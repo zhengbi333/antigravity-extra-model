@@ -6,7 +6,12 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-A clean, local-first **Google Antigravity** MCP App plugin that lets you connect your own third-party LLM endpoints (**OpenAI-compatible**, **Anthropic Native**, and **Gemini Native**), manage models & modalities in an in-app UI, control reasoning effort tiers, and collaborate seamlessly in large tasks and `/swarm` sessions—without patching Antigravity or touching Google credentials.
+**What is this?**  
+Google Antigravity does not natively let you plug in your own third-party API URLs and keys (OpenAI, Claude, DeepSeek, OpenRouter, Ollama, etc.). **Extra Model** solves this cleanly inside the official plugin system:
+
+- **Use your own URL & API keys directly inside Antigravity**: Configure custom endpoints, auto-fetch models, toggle individual models, and set modality & reasoning effort tiers from a built-in sidebar panel—no third-party cloud login, no client patching, and zero telemetry.
+- **Turn external models into subagents & `/swarm` teammates**: Antigravity's native agent remains your hands (reading/editing files and running commands), while automatically or manually dispatching architecture reviews, hard debugging, multimodal analysis, and `/swarm` worker roles to your configured GPT, Claude, DeepSeek, or local models.
+- *(Note on scope: This is an official, ToS-compliant MCP App plugin—not a binary patch that replaces Antigravity's top-bar primary model dropdown.)*
 
 ---
 
