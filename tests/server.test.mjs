@@ -13,7 +13,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const serverEntry = path.join(rootDir, 'dist', 'server.mjs');
 
 async function startMockUpstream() {
-  const counts = { anthropic: 0, gemini: 0 };
+  const counts = { anthropic: 0, gemini: 0, releaseChecks: 0 };
   const server = http.createServer(async (req, res) => {
     const url = req.url || '/';
     let bodyText = '';
@@ -22,6 +22,23 @@ async function startMockUpstream() {
     }
 
     res.setHeader('Content-Type', 'application/json');
+
+    if (req.method === 'GET' && url === '/mock-github/releases/latest') {
+      counts.releaseChecks += 1;
+      // Ensure update check sends zero API keys or authorization headers
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers['x-api-key'], undefined);
+      res.end(
+        JSON.stringify({
+          tag_name: 'v9.9.9',
+          name: 'v9.9.9: Super Update',
+          body: '- Added awesome new feature\n- Improved caching speed',
+          html_url: 'https://github.com/zhengbi333/antigravity-extra-model/releases/tag/v9.9.9',
+          published_at: '2026-12-06T00:00:00Z',
+        }),
+      );
+      return;
+    }
 
     if (req.method === 'GET' && url.startsWith('/v1/models')) {
       assert.equal(req.headers.authorization, 'Bearer test-openai-secret');
@@ -151,7 +168,11 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
 
   const transport = new StdioClientTransport({
     command: 'node',
-    args: [serverEntry, `--data-dir=${tmpDir}`],
+    args: [
+      serverEntry,
+      `--data-dir=${tmpDir}`,
+      `--update-url=${mock.baseUrl}/mock-github/releases/latest`,
+    ],
   });
   const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
 
@@ -176,11 +197,66 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
 
     const saveTool = toolsList.tools.find((t) => t.name === 'app_save_provider');
     assert.deepEqual(saveTool?._meta?.ui?.visibility, ['app']);
+    const checkUpdateTool = toolsList.tools.find((t) => t.name === 'app_check_updates');
+    assert.deepEqual(checkUpdateTool?._meta?.ui?.visibility, ['app']);
+    const setUpdateTool = toolsList.tools.find((t) => t.name === 'app_set_update_settings');
+    assert.deepEqual(setUpdateTool?._meta?.ui?.visibility, ['app']);
 
-    // Verify default dispatchMode is 'auto' and language is 'auto', and both can be toggled cleanly
+    // Verify default dispatchMode is 'auto', language is 'auto', and update autoCheck is true (12h)
     const initialAppState = await client.callTool({ name: 'app_get_state', arguments: {} });
     assert.equal(initialAppState.structuredContent.dispatchMode, 'auto');
     assert.equal(initialAppState.structuredContent.language, 'auto');
+    assert.equal(initialAppState.structuredContent.update.autoCheck, true);
+    assert.equal(initialAppState.structuredContent.update.checkIntervalHours, 12);
+    assert.equal(initialAppState.structuredContent.update.hasUpdate, false);
+
+    // Auto update check (first time -> due) fetches latest release & notes
+    const firstCheck = await client.callTool({
+      name: 'app_check_updates',
+      arguments: { force: false },
+    });
+    assert.equal(firstCheck.structuredContent.checked, true);
+    assert.equal(firstCheck.structuredContent.update.hasUpdate, true);
+    assert.equal(firstCheck.structuredContent.update.latestVersion, '9.9.9');
+    assert.equal(firstCheck.structuredContent.update.latestReleaseName, 'v9.9.9: Super Update');
+    assert.ok(firstCheck.structuredContent.update.latestReleaseNotes.includes('Added awesome new feature'));
+    assert.ok(firstCheck.structuredContent.update.agentUpdateCommandZh.includes('v9.9.9'));
+    assert.ok(firstCheck.structuredContent.update.agentUpdateCommandEn.includes('v9.9.9'));
+    assert.equal(mock.counts.releaseChecks, 1);
+
+    // Immediate second non-forced check must respect 12h interval and make 0 HTTP calls
+    const throttledCheck = await client.callTool({
+      name: 'app_check_updates',
+      arguments: { force: false },
+    });
+    assert.equal(throttledCheck.structuredContent.checked, false);
+    assert.equal(mock.counts.releaseChecks, 1);
+
+    // Disabling autoCheck works, while manual one-click check (force: true) still runs
+    const disabledUpdate = await client.callTool({
+      name: 'app_set_update_settings',
+      arguments: { autoCheck: false },
+    });
+    assert.equal(disabledUpdate.structuredContent.update.autoCheck, false);
+
+    const skippedWhenOff = await client.callTool({
+      name: 'app_check_updates',
+      arguments: { force: false },
+    });
+    assert.equal(skippedWhenOff.structuredContent.checked, false);
+    assert.equal(mock.counts.releaseChecks, 1);
+
+    const manualCheck = await client.callTool({
+      name: 'app_check_updates',
+      arguments: { force: true },
+    });
+    assert.equal(manualCheck.structuredContent.checked, true);
+    assert.equal(mock.counts.releaseChecks, 2);
+
+    await client.callTool({
+      name: 'app_set_update_settings',
+      arguments: { autoCheck: true },
+    });
 
     await client.callTool({
       name: 'app_set_language',

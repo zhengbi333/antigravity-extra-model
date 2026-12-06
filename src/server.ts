@@ -19,6 +19,13 @@ import {
   testProviderConnection,
 } from './providers.js';
 import {
+  DEFAULT_RELEASES_API_URL,
+  fetchLatestRelease,
+  isUpdateCheckDue,
+  PLUGIN_VERSION,
+  toAppUpdateView,
+} from './updater.js';
+import {
   ALL_DISPATCH_MODES,
   ALL_MODALITIES,
   ALL_REASONING_EFFORTS,
@@ -63,9 +70,14 @@ const DISPATCH_MODE_ENUM = z.enum(
 const LANGUAGE_ENUM = z.enum(ALL_UI_LANGUAGES as unknown as [UiLanguage, ...UiLanguage[]]);
 const PROTOCOL_ENUM = z.enum(['openai', 'anthropic', 'gemini']);
 
-function parseCliArgs(argv: string[]): { dataDir: string; appHtmlPath: string } {
+function parseCliArgs(argv: string[]): {
+  dataDir: string;
+  appHtmlPath: string;
+  updateApiUrl: string;
+} {
   let dataDir = process.env.EXTRA_MODEL_DATA_DIR?.trim() || '';
   let appHtmlPath = process.env.EXTRA_MODEL_APP_HTML?.trim() || '';
+  let updateApiUrl = process.env.EXTRA_MODEL_UPDATE_URL?.trim() || '';
 
   for (const arg of argv) {
     if (arg.startsWith('--data-dir=')) {
@@ -74,6 +86,8 @@ function parseCliArgs(argv: string[]): { dataDir: string; appHtmlPath: string } 
       dataDir = arg.slice('--data_dir='.length).trim();
     } else if (arg.startsWith('--app-html=')) {
       appHtmlPath = arg.slice('--app-html='.length).trim();
+    } else if (arg.startsWith('--update-url=')) {
+      updateApiUrl = arg.slice('--update-url='.length).trim();
     }
   }
 
@@ -84,8 +98,11 @@ function parseCliArgs(argv: string[]): { dataDir: string; appHtmlPath: string } 
   if (!appHtmlPath) {
     appHtmlPath = path.join(currentDir, 'app.html');
   }
+  if (!updateApiUrl) {
+    updateApiUrl = DEFAULT_RELEASES_API_URL;
+  }
 
-  return { dataDir, appHtmlPath };
+  return { dataDir, appHtmlPath, updateApiUrl };
 }
 
 function jsonContent(payload: unknown): {
@@ -151,14 +168,14 @@ function pruneSessions(sessions: Map<string, SessionState>): void {
 }
 
 async function main(): Promise<void> {
-  const { dataDir, appHtmlPath } = parseCliArgs(process.argv.slice(2));
+  const { dataDir, appHtmlPath, updateApiUrl } = parseCliArgs(process.argv.slice(2));
   const store = new ProviderStore(dataDir);
   const sessions = new Map<string, SessionState>();
 
   const server = new McpServer(
     {
       name: 'extra-model',
-      version: '0.4.1',
+      version: PLUGIN_VERSION,
     },
     {
       capabilities: {
@@ -580,10 +597,106 @@ async function main(): Promise<void> {
         configPath: store.filePath,
         dispatchMode: data.dispatchMode,
         language: data.language,
+        update: toAppUpdateView(data.update),
         modalities: ALL_MODALITIES,
         reasoningEfforts: ALL_REASONING_EFFORTS,
         providers: store.toAppViews(data.providers),
       });
+    },
+  );
+
+  server.registerTool(
+    'app_set_update_settings',
+    {
+      title: 'Set Update Check Settings',
+      description:
+        'App-only tool to enable or disable automatic 12-hour GitHub Release update checks.',
+      inputSchema: {
+        autoCheck: z.boolean(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const updated = await store.mutate((current) => {
+        const nextUpdate = {
+          ...current.update,
+          autoCheck: args.autoCheck,
+        };
+        return {
+          data: { ...current, update: nextUpdate },
+          result: nextUpdate,
+        };
+      });
+      return jsonContent({ update: toAppUpdateView(updated) });
+    },
+  );
+
+  server.registerTool(
+    'app_check_updates',
+    {
+      title: 'Check GitHub Release Updates',
+      description:
+        'App-only tool to check GitHub public Releases API for a newer Extra Model release (read-only, zero local data uploaded). Respects 12h interval and autoCheck flag unless force=true.',
+      inputSchema: {
+        force: z
+          .boolean()
+          .optional()
+          .describe('When true (manual one-click check), always query GitHub even if autoCheck is disabled or <12h since last check.'),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const currentData = await store.load();
+      const force = Boolean(args.force);
+      if (!force && !isUpdateCheckDue(currentData.update)) {
+        return jsonContent({
+          checked: false,
+          update: toAppUpdateView(currentData.update),
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      try {
+        const latest = await fetchLatestRelease(updateApiUrl);
+        const saved = await store.mutate((current) => {
+          const nextUpdate = {
+            ...current.update,
+            lastCheckedAt: nowIso,
+            latestVersion: latest.version,
+            latestReleaseName: latest.releaseName,
+            latestReleaseNotes: latest.releaseNotes,
+            latestReleaseUrl: latest.releaseUrl,
+            latestPublishedAt: latest.publishedAt,
+            lastError: undefined,
+          };
+          return {
+            data: { ...current, update: nextUpdate },
+            result: nextUpdate,
+          };
+        });
+        return jsonContent({
+          checked: true,
+          update: toAppUpdateView(saved),
+        });
+      } catch (err) {
+        const message = (err as Error).message || 'Update check failed';
+        const saved = await store.mutate((current) => {
+          const nextUpdate = {
+            ...current.update,
+            lastCheckedAt: nowIso,
+            lastError: message,
+          };
+          return {
+            data: { ...current, update: nextUpdate },
+            result: nextUpdate,
+          };
+        });
+        return jsonContent({
+          checked: true,
+          error: message,
+          update: toAppUpdateView(saved),
+        });
+      }
     },
   );
 

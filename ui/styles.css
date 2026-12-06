@@ -953,3 +953,230 @@ body {
   color: var(--em-text-faint);
   word-break: break-all;
 }
+
+/* Update Self-Check Trigger, Red Dot, Banner & Drawer */
+.update-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-trigger.has-update {
+  border-color: var(--em-danger-border);
+  color: var(--em-danger);
+  background: var(--em-danger-bg);
+}
+
+.update-red-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 0 2px var(--em-surface);
+}
+
+.update-dot-inline {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  flex-shrink: 0;
+}
+
+.update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: var(--em-radius-lg);
+  border: 1px solid var(--em-danger-border);
+  background: var(--em-danger-bg);
+  color: var(--em-text);
+}
+
+.update-banner-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.update-banner-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--em-danger);
+}
+
+.update-banner-sub {
+  font-size: 12px;
+  color: var(--em-text-muted);
+}
+
+.update-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-panel {
+  padding: 13px 15px;
+  background: var(--em-surface);
+  border: 1px solid var(--em-border);
+  border-radius: var(--em-radius-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.update-panel.has-update {
+  border-color: var(--em-danger-border);
+}
+
+.update-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.update-panel-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-panel-title {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.update-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--em-surface-subtle);
+  color: var(--em-text-muted);
+}
+
+.update-badge.latest {
+  background: var(--em-success-bg);
+  color: var(--em-success);
+}
+
+.update-badge.available {
+  background: var(--em-danger-bg);
+  color: var(--em-danger);
+}
+
+.update-badge.error {
+  background: var(--em-danger-bg);
+  color: var(--em-danger);
+}
+
+.update-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--em-radius-md);
+  background: var(--em-surface-subtle);
+}
+
+.update-controls-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.update-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--em-text);
+  cursor: pointer;
+}
+
+.update-meta-line {
+  font-size: 11.5px;
+  color: var(--em-text-muted);
+}
+
+.update-notes-box {
+  border: 1px solid var(--em-border);
+  border-radius: var(--em-radius-md);
+  padding: 10px 12px;
+  background: var(--em-surface-subtle);
+}
+
+.update-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--em-text);
+}
+
+.update-notes-body {
+  margin: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--em-text);
+}
+
+.update-cmd-box {
+  border: 1px solid var(--em-accent-border);
+  border-radius: var(--em-radius-md);
+  padding: 10px 12px;
+  background: var(--em-accent-bg);
+}
+
+.update-cmd-text {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: var(--em-radius-sm);
+  border: 1px solid var(--em-border);
+  background: var(--em-surface);
+  color: var(--em-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.update-url-hint {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--em-text-muted);
+  word-break: break-all;
+}

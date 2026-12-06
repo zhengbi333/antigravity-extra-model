@@ -30,7 +30,9 @@ Google Antigravity 默认不支持直接填入你自己的第三方大模型 URL
   - **智能协同（Auto）**：遇到多文件架构设计、复杂重构、高风险审查、疑难排错及 `/swarm` 协调者桥接交叉评审时，自动调度已启用的第三方模型；模型档位设为 `智能/默认` 时按难度自适应选择 `low`/`medium`/`high`/`xhigh`。
   - **仅手动（Manual）**：仅在你明确点名时才调用第三方 API，随时控费。
 - **多轮会话记忆与全协议 Prompt Caching 加速**  
-  `call_extra_model` 支持内存级 `sessionId` 多轮会话复用，多轮追问时自动保持前缀完全一致以命中上游提示词缓存；支持 OpenAI `prompt_cache_key`（不兼容老中转站时自动降级重试）、Anthropic 原生 `cache_control: { type: "ephemeral" }` 断点注入与 Gemini 隐式缓存统计，并在返回头直接回显 `cached` / `cache_write` Token 数。
+  `call_extra_model` 支持内存级 `sessionId` 多轮会话复用与零拷贝 `filePaths` 直传，多轮追问时自动保持前缀完全一致以命中上游提示词缓存；支持 OpenAI `prompt_cache_key`（不兼容老中转站时自动降级重试）、Anthropic 原生 `cache_control: { type: "ephemeral" }` 断点注入与 Gemini 隐式缓存统计，并在返回头直接回显 `cached` / `cache_write` Token 数。
+- **内置 Release 自检更新（可随时关闭）**  
+  打开面板时默认每 12 小时纯只读查询一次 GitHub 公开 Release（0 后台常驻、绝不上传任何本地配置或密钥，可在面板内一键关闭）。发现新版本时自动亮红点，展示本次 Release 更新内容，并提供**一键复制给 Antigravity Agent 的升级指令**与随时可用的**一键自检**按钮。
 
 ---
 

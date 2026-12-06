@@ -24,11 +24,17 @@
               <button id="btn-mode-manual" type="button" class="seg-btn">仅手动</button>
             </div>
           </div>
+          <button id="btn-update-panel" type="button" class="btn btn-secondary btn-sm update-trigger" title="检查更新 / Check updates">
+            <span id="update-trigger-text">v0.5.0</span>
+            <span id="update-red-dot" class="update-red-dot hidden" aria-hidden="true"></span>
+          </button>
           <button id="btn-lang-toggle" type="button" class="btn btn-secondary btn-sm" title="Switch language / 切换中英文">EN</button>
           <button id="btn-refresh" type="button" class="btn btn-ghost">刷新</button>
           <button id="btn-new-provider" type="button" class="btn btn-primary">+ 新增渠道</button>
         </div>
       </header>
+
+      <section id="update-strip"></section>
 
       <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
 

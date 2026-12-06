@@ -1,6 +1,6 @@
 {
   "name": "extra-model-antigravity-plugin",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Antigravity MCP App plugin to configure and call custom third-party LLM endpoints (OpenAI-compatible, Anthropic, Gemini) with local API key isolation, auto model discovery, modality & reasoning tier management, and bilingual UI.",
   "type": "module",
   "license": "MIT",

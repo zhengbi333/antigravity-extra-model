@@ -13,6 +13,7 @@ import type {
   SanitizedProviderView,
   StoreData,
   UiLanguage,
+  UpdateCheckState,
 } from './types.js';
 import {
   ALL_DISPATCH_MODES,
@@ -20,6 +21,7 @@ import {
   ALL_REASONING_EFFORTS,
   ALL_UI_LANGUAGES,
 } from './types.js';
+import { createDefaultUpdateState, DEFAULT_UPDATE_INTERVAL_HOURS } from './updater.js';
 
 const VALID_PROTOCOLS = new Set<ProtocolType>(['openai', 'anthropic', 'gemini']);
 const VALID_MODALITIES = new Set<ModalityType>(ALL_MODALITIES);
@@ -213,6 +215,31 @@ function normalizeProvider(raw: Partial<ProviderConfig>): ProviderConfig | null 
   };
 }
 
+function normalizeUpdateState(raw?: Partial<UpdateCheckState>): UpdateCheckState {
+  const defaults = createDefaultUpdateState();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const interval =
+    typeof raw.checkIntervalHours === 'number' &&
+    Number.isFinite(raw.checkIntervalHours) &&
+    raw.checkIntervalHours >= 1 &&
+    raw.checkIntervalHours <= 168
+      ? Math.floor(raw.checkIntervalHours)
+      : DEFAULT_UPDATE_INTERVAL_HOURS;
+  return {
+    autoCheck: raw.autoCheck !== false,
+    checkIntervalHours: interval,
+    lastCheckedAt: typeof raw.lastCheckedAt === 'string' ? raw.lastCheckedAt : undefined,
+    latestVersion: typeof raw.latestVersion === 'string' ? raw.latestVersion : undefined,
+    latestReleaseName:
+      typeof raw.latestReleaseName === 'string' ? raw.latestReleaseName : undefined,
+    latestReleaseNotes:
+      typeof raw.latestReleaseNotes === 'string' ? raw.latestReleaseNotes : undefined,
+    latestReleaseUrl: typeof raw.latestReleaseUrl === 'string' ? raw.latestReleaseUrl : undefined,
+    latestPublishedAt: typeof raw.latestPublishedAt === 'string' ? raw.latestPublishedAt : undefined,
+    lastError: typeof raw.lastError === 'string' ? raw.lastError : undefined,
+  };
+}
+
 /**
  * Persistent local JSON store for extra model providers and models.
  * Writes are serialized in-process and flushed atomically to prevent corruption.
@@ -245,11 +272,18 @@ export class ProviderStore {
         typeof parsed.language === 'string' && VALID_LANGUAGES.has(parsed.language as UiLanguage)
           ? (parsed.language as UiLanguage)
           : 'auto';
-      return { version: 1, dispatchMode, language, providers };
+      const update = normalizeUpdateState(parsed.update);
+      return { version: 1, dispatchMode, language, update, providers };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
-        return { version: 1, dispatchMode: 'auto', language: 'auto', providers: [] };
+        return {
+          version: 1,
+          dispatchMode: 'auto',
+          language: 'auto',
+          update: createDefaultUpdateState(),
+          providers: [],
+        };
       }
       throw new Error(`Failed to read provider config at ${this.filePath}: ${(err as Error).message}`);
     }

@@ -72,10 +72,30 @@ export type UiLanguage = 'auto' | 'zh' | 'en';
 
 export const ALL_UI_LANGUAGES: readonly UiLanguage[] = ['auto', 'zh', 'en'] as const;
 
+export interface UpdateCheckState {
+  autoCheck: boolean;
+  checkIntervalHours: number;
+  lastCheckedAt?: string;
+  latestVersion?: string;
+  latestReleaseName?: string;
+  latestReleaseNotes?: string;
+  latestReleaseUrl?: string;
+  latestPublishedAt?: string;
+  lastError?: string;
+}
+
+export interface AppUpdateView extends UpdateCheckState {
+  currentVersion: string;
+  hasUpdate: boolean;
+  agentUpdateCommandZh: string;
+  agentUpdateCommandEn: string;
+}
+
 export interface StoreData {
   version: 1;
   dispatchMode: DispatchMode;
   language: UiLanguage;
+  update: UpdateCheckState;
   providers: ProviderConfig[];
 }
 

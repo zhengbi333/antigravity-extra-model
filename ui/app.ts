@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import type {
   AppProviderView,
+  AppUpdateView,
   DispatchMode,
   ModalityType,
   ModelConfig,
@@ -18,6 +19,7 @@ interface AppStateResponse {
   configPath: string;
   dispatchMode: DispatchMode;
   language: UiLanguage;
+  update?: AppUpdateView;
   providers: AppProviderView[];
 }
 
@@ -100,11 +102,16 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.4.1' }, {});
+const app = new App({ name: 'Extra Model', version: '0.5.0' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';
 let languagePref: UiLanguage = 'auto';
+let updateState: AppUpdateView | null = null;
+let updatePanelOpen = false;
+let dismissedUpdateBannerVersion: string | null = null;
+let checkingUpdates = false;
+let autoCheckTriggeredThisBoot = false;
 let hostLocale = '';
 let configPath = '';
 let selectedId: string | 'NEW' | null = null;
@@ -261,6 +268,7 @@ async function refreshState(preferredId?: string): Promise<void> {
       providers = state.providers ?? [];
       dispatchMode = state.dispatchMode ?? 'auto';
       languagePref = state.language ?? 'auto';
+      updateState = state.update ?? null;
       configPath = state.configPath ?? '';
       if (preferredId) {
         selectedId = preferredId;
@@ -310,6 +318,17 @@ function renderSummary(): void {
     manualBtn.className = `seg-btn ${dispatchMode === 'manual' ? 'active' : ''}`;
   }
   if (langBtn) langBtn.textContent = lang === 'en' ? '中文' : 'EN';
+  const updateTriggerBtn = document.getElementById('btn-update-panel');
+  const updateTriggerText = document.getElementById('update-trigger-text');
+  const updateRedDot = document.getElementById('update-red-dot');
+  if (updateTriggerBtn && updateTriggerText && updateRedDot) {
+    const curVer = updateState?.currentVersion ?? '0.5.0';
+    const hasUpdate = Boolean(updateState?.hasUpdate);
+    updateTriggerText.textContent = hasUpdate && updateState?.latestVersion ? `v${curVer} → v${updateState.latestVersion}` : `v${curVer}`;
+    updateTriggerBtn.title = s.updateBtnTitle(curVer, hasUpdate);
+    updateTriggerBtn.className = `btn btn-secondary btn-sm update-trigger${hasUpdate ? ' has-update' : ''}`;
+    updateRedDot.className = hasUpdate ? 'update-red-dot' : 'update-red-dot hidden';
+  }
   if (refreshBtn) {
     refreshBtn.textContent = s.refresh;
     refreshBtn.title = s.refreshTitle;
@@ -1178,8 +1197,259 @@ function bindModelRowEvents(currentProvider: AppProviderView): void {
   });
 }
 
+function formatTimestamp(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  try {
+    return d.toLocaleString(resolveLang() === 'en' ? 'en-US' : 'zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function getActiveAgentUpdateCommand(): string {
+  if (!updateState) return '';
+  return resolveLang() === 'en'
+    ? updateState.agentUpdateCommandEn
+    : updateState.agentUpdateCommandZh;
+}
+
+async function copyTextWithFallback(text: string, textareaEl?: HTMLTextAreaElement | null): Promise<void> {
+  const s = t();
+  if (!text) return;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      showToast(s.updateCmdCopied, 'success');
+      return;
+    }
+  } catch {
+    // Fall back to execCommand below inside sandboxed iframe
+  }
+
+  let tempArea: HTMLTextAreaElement | null = null;
+  const target = textareaEl ?? (() => {
+    tempArea = document.createElement('textarea');
+    tempArea.value = text;
+    tempArea.setAttribute('readonly', 'true');
+    tempArea.style.position = 'fixed';
+    tempArea.style.opacity = '0';
+    document.body.appendChild(tempArea);
+    return tempArea;
+  })();
+
+  target.focus();
+  target.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  }
+  if (tempArea) document.body.removeChild(tempArea);
+  showToast(copied ? s.updateCmdCopied : s.updateCmdCopyManual, copied ? 'success' : 'info');
+}
+
+async function runUpdateCheck(force: boolean): Promise<void> {
+  if (checkingUpdates) return;
+  checkingUpdates = true;
+  renderUpdateStrip();
+  try {
+    const res = await callAppTool<{
+      checked: boolean;
+      error?: string;
+      update: AppUpdateView;
+    }>('app_check_updates', { force });
+    updateState = res.update;
+    if (res.update.hasUpdate) {
+      dismissedUpdateBannerVersion = null;
+    }
+    renderSummary();
+    renderUpdateStrip();
+    if (force) {
+      if (res.error) {
+        showToast(t().toastUpdateCheckFail(res.error), 'error');
+      } else if (res.update.hasUpdate && res.update.latestVersion) {
+        updatePanelOpen = true;
+        renderUpdateStrip();
+        showToast(t().toastUpdateFound(res.update.latestVersion), 'info');
+      } else {
+        showToast(t().toastUpdateUpToDate(res.update.currentVersion), 'success');
+      }
+    }
+  } catch (err) {
+    if (force) {
+      showToast(t().toastUpdateCheckFail((err as Error).message), 'error');
+    }
+  } finally {
+    checkingUpdates = false;
+    renderSummary();
+    renderUpdateStrip();
+  }
+}
+
+function renderUpdateStrip(): void {
+  const container = document.getElementById('update-strip');
+  if (!container) return;
+  if (!updateState) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const s = t();
+  const u = updateState;
+  const agentCmd = getActiveAgentUpdateCommand();
+
+  if (!updatePanelOpen) {
+    if (!u.hasUpdate || !u.latestVersion || dismissedUpdateBannerVersion === u.latestVersion) {
+      container.innerHTML = '';
+      return;
+    }
+
+    container.innerHTML = `
+      <div class="update-banner" role="region" aria-label="Update available">
+        <div class="update-banner-left">
+          <span class="update-dot-inline"></span>
+          <span class="update-banner-title">${esc(s.updateBannerTitle(u.latestVersion, u.currentVersion))}</span>
+          ${u.latestReleaseName ? `<span class="update-banner-sub">${esc(u.latestReleaseName)}</span>` : ''}
+        </div>
+        <div class="update-banner-actions">
+          <button id="btn-banner-open-update" type="button" class="btn btn-secondary btn-sm">${esc(s.updateBannerView)}</button>
+          <button id="btn-banner-copy-cmd" type="button" class="btn btn-primary btn-sm">${esc(s.updateCmdCopy)}</button>
+          <button id="btn-banner-dismiss" type="button" class="btn btn-ghost btn-sm" title="${esc(s.closeBannerTitle)}">✕</button>
+        </div>
+      </div>
+    `;
+
+    container.querySelector('#btn-banner-open-update')?.addEventListener('click', () => {
+      updatePanelOpen = true;
+      renderUpdateStrip();
+    });
+    container.querySelector('#btn-banner-copy-cmd')?.addEventListener('click', () => {
+      void copyTextWithFallback(agentCmd);
+    });
+    container.querySelector('#btn-banner-dismiss')?.addEventListener('click', () => {
+      dismissedUpdateBannerVersion = u.latestVersion ?? null;
+      renderUpdateStrip();
+    });
+    return;
+  }
+
+  let badgeClass = 'update-badge';
+  let badgeHtml = esc(s.updateStatusUnchecked);
+  if (u.hasUpdate && u.latestVersion) {
+    badgeClass = 'update-badge available';
+    badgeHtml = `<span class="update-dot-inline"></span>${esc(s.updateStatusAvailable(u.latestVersion))}`;
+  } else if (u.lastError) {
+    badgeClass = 'update-badge error';
+    badgeHtml = esc(s.updateStatusError(u.lastError));
+  } else if (u.lastCheckedAt) {
+    badgeClass = 'update-badge latest';
+    badgeHtml = esc(s.updateStatusLatest(u.currentVersion));
+  }
+
+  const lastCheckedText = u.lastCheckedAt
+    ? s.updateLastChecked(formatTimestamp(u.lastCheckedAt))
+    : s.updateNeverChecked;
+
+  const hasNotes = Boolean(u.latestReleaseNotes || u.latestReleaseName);
+
+  container.innerHTML = `
+    <div class="update-panel${u.hasUpdate ? ' has-update' : ''}" role="region" aria-label="${esc(s.updatePanelTitle)}">
+      <div class="update-panel-head">
+        <div class="update-panel-title-wrap">
+          <span class="update-panel-title">${esc(s.updatePanelTitle)}</span>
+          <span class="${badgeClass}">${badgeHtml}</span>
+          <span class="update-meta-line">${esc(lastCheckedText)}</span>
+        </div>
+        <button id="btn-close-update-panel" type="button" class="btn btn-ghost btn-sm" title="${esc(s.closeBannerTitle)}">✕</button>
+      </div>
+
+      <div class="update-controls">
+        <div class="update-controls-left">
+          <label class="update-toggle-label">
+            <span class="switch">
+              <input id="chk-auto-update" type="checkbox" ${u.autoCheck ? 'checked' : ''} />
+              <span class="slider"></span>
+            </span>
+            <span>${esc(s.updateAutoLabel(u.checkIntervalHours))}</span>
+          </label>
+          <span class="update-meta-line">${esc(s.updatePrivacyHint)}</span>
+        </div>
+        <button id="btn-check-update-now" type="button" class="btn btn-secondary btn-sm" ${checkingUpdates ? 'disabled' : ''}>
+          ${esc(checkingUpdates ? s.updateChecking : s.updateCheckNow)}
+        </button>
+      </div>
+
+      ${
+        hasNotes
+          ? `
+        <div class="update-notes-box">
+          <div class="update-subhead">
+            <span>${esc(s.updateNotesHeading(u.latestReleaseName))}</span>
+            ${u.latestPublishedAt ? `<span class="update-meta-line">${esc(s.updatePublishedAt(formatTimestamp(u.latestPublishedAt)))}</span>` : ''}
+          </div>
+          ${u.latestReleaseNotes ? `<pre class="update-notes-body">${esc(u.latestReleaseNotes)}</pre>` : ''}
+          ${u.latestReleaseUrl ? `<div class="update-url-hint">${esc(s.updateReleaseUrlLabel(u.latestReleaseUrl))}</div>` : ''}
+        </div>
+      `
+          : ''
+      }
+
+      <div class="update-cmd-box">
+        <div class="update-subhead">
+          <span>${esc(s.updateCmdHeading)}</span>
+          <button id="btn-copy-agent-update" type="button" class="btn btn-primary btn-sm">${esc(s.updateCmdCopy)}</button>
+        </div>
+        <textarea id="txt-agent-update-cmd" class="update-cmd-text" readonly>${esc(agentCmd)}</textarea>
+      </div>
+    </div>
+  `;
+
+  container.querySelector('#btn-close-update-panel')?.addEventListener('click', () => {
+    updatePanelOpen = false;
+    renderUpdateStrip();
+  });
+
+  container.querySelector('#btn-check-update-now')?.addEventListener('click', () => {
+    void runUpdateCheck(true);
+  });
+
+  container.querySelector('#btn-copy-agent-update')?.addEventListener('click', () => {
+    const area = container.querySelector<HTMLTextAreaElement>('#txt-agent-update-cmd');
+    void copyTextWithFallback(agentCmd, area);
+  });
+
+  container.querySelector<HTMLInputElement>('#chk-auto-update')?.addEventListener('change', async (ev) => {
+    const checkbox = ev.currentTarget as HTMLInputElement;
+    const nextVal = checkbox.checked;
+    try {
+      const res = await callAppTool<{ update: AppUpdateView }>('app_set_update_settings', {
+        autoCheck: nextVal,
+      });
+      updateState = res.update;
+      renderSummary();
+      renderUpdateStrip();
+      showToast(
+        nextVal ? t().toastUpdateAutoOn(res.update.checkIntervalHours) : t().toastUpdateAutoOff,
+        'success',
+      );
+    } catch (err) {
+      checkbox.checked = !nextVal;
+      showToast(t().toastUpdateCheckFail((err as Error).message), 'error');
+    }
+  });
+}
+
 function renderAll(): void {
   renderSummary();
+  renderUpdateStrip();
   renderSidebar();
   renderProviderSection();
   renderModelsSection();
@@ -1193,6 +1463,11 @@ async function boot(): Promise<void> {
     confirmDeleteId = null;
     draft = createEmptyDraft();
     renderAll();
+  });
+
+  document.getElementById('btn-update-panel')?.addEventListener('click', () => {
+    updatePanelOpen = !updatePanelOpen;
+    renderUpdateStrip();
   });
 
   document.getElementById('btn-refresh')?.addEventListener('click', () => {
@@ -1261,6 +1536,10 @@ async function boot(): Promise<void> {
   if (ctx?.locale) hostLocale = ctx.locale;
 
   await refreshState();
+  if (!autoCheckTriggeredThisBoot && updateState?.autoCheck) {
+    autoCheckTriggeredThisBoot = true;
+    void runUpdateCheck(false);
+  }
 }
 
 void boot();

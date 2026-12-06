@@ -104,6 +104,32 @@ export interface UiStrings {
   toastModeAuto: string;
   toastModeManual: string;
   toastModeFail: (msg: string) => string;
+  updateBtnTitle: (ver: string, hasUpdate: boolean) => string;
+  updateBannerTitle: (latest: string, current: string) => string;
+  updateBannerView: string;
+  updatePanelTitle: string;
+  updateStatusLatest: (ver: string) => string;
+  updateStatusAvailable: (latest: string) => string;
+  updateStatusUnchecked: string;
+  updateStatusError: (msg: string) => string;
+  updateAutoLabel: (hours: number) => string;
+  updateCheckNow: string;
+  updateChecking: string;
+  updateLastChecked: (when: string) => string;
+  updateNeverChecked: string;
+  updatePrivacyHint: string;
+  updateNotesHeading: (title?: string) => string;
+  updatePublishedAt: (when: string) => string;
+  updateCmdHeading: string;
+  updateCmdCopy: string;
+  updateCmdCopied: string;
+  updateCmdCopyManual: string;
+  updateReleaseUrlLabel: (url: string) => string;
+  toastUpdateFound: (latest: string) => string;
+  toastUpdateUpToDate: (current: string) => string;
+  toastUpdateCheckFail: (msg: string) => string;
+  toastUpdateAutoOn: (hours: number) => string;
+  toastUpdateAutoOff: string;
   defaultProviderName: string;
   presets: Record<string, string>;
   modalities: Record<ModalityType, { label: string; title: string }>;
@@ -214,6 +240,33 @@ const ZH: UiStrings = {
   toastModeAuto: '已切至「智能协同」：大型任务与 /swarm 将自动协同已启用模型并自适应思考强度',
   toastModeManual: '已切至「仅手动」：仅在你明确指定时才调用第三方 API',
   toastModeFail: (m) => `切换调度策略失败：${m}`,
+  updateBtnTitle: (ver, hasUpdate) =>
+    hasUpdate ? `发现新版本（当前 v${ver}），点击查看更新内容与命令` : `当前版本 v${ver}，点击检查更新`,
+  updateBannerTitle: (latest, current) => `发现新版本 v${latest}（当前 v${current}）`,
+  updateBannerView: '查看更新内容',
+  updatePanelTitle: '插件更新检查',
+  updateStatusLatest: (ver) => `已是最新 v${ver}`,
+  updateStatusAvailable: (latest) => `有新版本 v${latest}`,
+  updateStatusUnchecked: '尚未检查',
+  updateStatusError: (m) => `检查失败：${m}`,
+  updateAutoLabel: (h) => `每 ${h} 小时自动检查新 Release`,
+  updateCheckNow: '一键自检',
+  updateChecking: '检查中...',
+  updateLastChecked: (w) => `上次检查：${w}`,
+  updateNeverChecked: '尚未检查过',
+  updatePrivacyHint: '仅纯只读查询 GitHub 公开 Release 版本，绝不上传任何本地配置或密钥',
+  updateNotesHeading: (title) => (title ? `更新内容 · ${title}` : '本次更新内容'),
+  updatePublishedAt: (w) => `发布时间：${w}`,
+  updateCmdHeading: '复制下方指令发给 Antigravity Agent 即可自动更新（保留你的配置与密钥）',
+  updateCmdCopy: '一键复制给 Agent',
+  updateCmdCopied: '已复制更新指令，直接粘贴发给 Antigravity Agent 即可升级',
+  updateCmdCopyManual: '已选中指令文本，请按 Ctrl+C 复制后发给 Agent',
+  updateReleaseUrlLabel: (url) => `Release 页面：${url}`,
+  toastUpdateFound: (latest) => `发现新 Release v${latest}！可展开查看更新内容并复制升级指令给 Agent`,
+  toastUpdateUpToDate: (current) => `当前已是最新版本 v${current}`,
+  toastUpdateCheckFail: (m) => `检查更新失败：${m}`,
+  toastUpdateAutoOn: (h) => `已开启每 ${h} 小时自动检查更新`,
+  toastUpdateAutoOff: '已关闭自动检查更新（仍可随时点「一键自检」手动检查）',
   defaultProviderName: '我的中转站',
   presets: {
     relay: 'OpenAI 中转站',
@@ -346,6 +399,35 @@ const EN: UiStrings = {
   toastModeAuto: 'Switched to Auto: complex tasks & /swarm may dispatch enabled models with adaptive effort',
   toastModeManual: 'Switched to Manual: third-party APIs are called only when explicitly requested',
   toastModeFail: (m) => `Failed to switch dispatch mode: ${m}`,
+  updateBtnTitle: (ver, hasUpdate) =>
+    hasUpdate
+      ? `New release available (current v${ver}) — click to view release notes & update command`
+      : `Current version v${ver} — click to check for updates`,
+  updateBannerTitle: (latest, current) => `New release v${latest} available (current v${current})`,
+  updateBannerView: 'Release Notes & Command',
+  updatePanelTitle: 'Plugin Update Check',
+  updateStatusLatest: (ver) => `Up to date (v${ver})`,
+  updateStatusAvailable: (latest) => `Update v${latest} available`,
+  updateStatusUnchecked: 'Not checked yet',
+  updateStatusError: (m) => `Check failed: ${m}`,
+  updateAutoLabel: (h) => `Auto-check new releases every ${h}h`,
+  updateCheckNow: 'Check Now',
+  updateChecking: 'Checking...',
+  updateLastChecked: (w) => `Last checked: ${w}`,
+  updateNeverChecked: 'Never checked yet',
+  updatePrivacyHint: 'Read-only GitHub public Release lookup — zero local config or API keys uploaded',
+  updateNotesHeading: (title) => (title ? `Release Notes · ${title}` : 'Release Notes'),
+  updatePublishedAt: (w) => `Published: ${w}`,
+  updateCmdHeading: 'Copy this prompt and send it to Antigravity Agent to upgrade safely (preserves your keys)',
+  updateCmdCopy: 'Copy for Agent',
+  updateCmdCopied: 'Update prompt copied — paste it into Antigravity chat to upgrade',
+  updateCmdCopyManual: 'Prompt selected — press Ctrl+C / Cmd+C to copy for Agent',
+  updateReleaseUrlLabel: (url) => `Release page: ${url}`,
+  toastUpdateFound: (latest) => `New release v${latest} found! Open the update panel to view notes & copy the Agent prompt`,
+  toastUpdateUpToDate: (current) => `You are already on the latest version (v${current})`,
+  toastUpdateCheckFail: (m) => `Update check failed: ${m}`,
+  toastUpdateAutoOn: (h) => `Enabled automatic update check every ${h}h`,
+  toastUpdateAutoOff: 'Disabled automatic update checks (you can still click "Check Now" anytime)',
   defaultProviderName: 'My OpenAI Relay',
   presets: {
     relay: 'OpenAI Relay',
