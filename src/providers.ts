@@ -104,7 +104,7 @@ async function fetchJsonWithTimeout(
     data = null;
   }
   if (!response.ok) {
-    const safeBody = redactErrorText(rawText.slice(0, 600), secretToRedact);
+    const safeBody = redactErrorText(rawText, secretToRedact).slice(0, 600);
     const extracted =
       (data as { error?: { message?: string }; message?: string } | null)?.error?.message ??
       (data as { message?: string } | null)?.message;
@@ -392,6 +392,11 @@ export async function invokeExtraModel(
       }
       return true;
     });
+    if (nonSystem.length === 0) {
+      throw new Error(
+        'Anthropic protocol requires at least one non-system ("user" or "assistant") message or "prompt".',
+      );
+    }
 
     const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
     const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
@@ -480,6 +485,11 @@ export async function invokeExtraModel(
     }
     return true;
   });
+  if (nonSystem.length === 0) {
+    throw new Error(
+      'Gemini protocol requires at least one non-system ("user" or "assistant") message or "prompt".',
+    );
+  }
 
   const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
   const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;

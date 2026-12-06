@@ -13,6 +13,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const serverEntry = path.join(rootDir, 'dist', 'server.mjs');
 
 async function startMockUpstream() {
+  const counts = { anthropic: 0, gemini: 0 };
   const server = http.createServer(async (req, res) => {
     const url = req.url || '/';
     let bodyText = '';
@@ -34,13 +35,21 @@ async function startMockUpstream() {
 
     if (req.method === 'POST' && url.startsWith('/v1/chat/completions')) {
       const payload = JSON.parse(bodyText);
+      const lastMsg = payload.messages.at(-1)?.content;
+      if (lastMsg === 'trigger-long-secret-error') {
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'text/plain');
+        // Place the 18-char API key across byte 600 (indices 590..607) in a >600-char body.
+        res.end(`${'x'.repeat(590)}test-openai-secret${'y'.repeat(80)}`);
+        return;
+      }
       res.end(
         JSON.stringify({
           choices: [
             {
               finish_reason: 'stop',
               message: {
-                content: `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:${payload.messages.at(-1).content}`,
+                content: `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:${lastMsg}`,
                 reasoning_content: 'mock-thought',
               },
             },
@@ -52,8 +61,10 @@ async function startMockUpstream() {
     }
 
     if (req.method === 'POST' && url === '/v1/messages') {
+      counts.anthropic += 1;
       assert.equal(req.headers['x-api-key'], 'test-anthropic-secret');
       const payload = JSON.parse(bodyText);
+      assert.ok(Array.isArray(payload.messages) && payload.messages.length > 0, 'Anthropic messages must not be empty');
       res.end(
         JSON.stringify({
           stop_reason: 'end_turn',
@@ -70,8 +81,10 @@ async function startMockUpstream() {
     }
 
     if (req.method === 'POST' && url.includes('/v1beta/models/')) {
+      counts.gemini += 1;
       assert.equal(req.headers['x-goog-api-key'], 'test-gemini-secret');
       const payload = JSON.parse(bodyText);
+      assert.ok(Array.isArray(payload.contents) && payload.contents.length > 0, 'Gemini contents must not be empty');
       res.end(
         JSON.stringify({
           candidates: [
@@ -100,6 +113,7 @@ async function startMockUpstream() {
   const addr = server.address();
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
+    counts,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -303,6 +317,49 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       arguments: { provider: gemId, model: 'gemini-custom', prompt: 'hi' },
     });
     assert.ok(gemRes.content[0].text.includes('gemini-ok:budget=2048'));
+
+    // 7. Regression: upstream non-2xx error >600 chars with API key across byte 600 must redact before slicing
+    const boundaryErr = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-4o-mini',
+        prompt: 'trigger-long-secret-error',
+      },
+    });
+    assert.equal(boundaryErr.isError, true);
+    const boundaryErrText = boundaryErr.content[0].text;
+    assert.ok(boundaryErrText.includes('HTTP 502:'), `Expected HTTP 502 error, got: ${boundaryErrText}`);
+    assert.ok(boundaryErrText.includes('[REDACTED]'), `Expected [REDACTED] marker in error: ${boundaryErrText}`);
+    assert.ok(!boundaryErrText.includes('test-openai-secret'), 'Must not leak full API key');
+    assert.ok(!boundaryErrText.includes('test-opena'), 'Must not leak API key prefix across 600-char boundary');
+
+    // 8. Regression: Anthropic and Gemini reject system-only messages locally without calling upstream
+    const anthropicCallsBefore = mock.counts.anthropic;
+    const antSystemOnly = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: antId,
+        model: 'claude-sonnet',
+        messages: [{ role: 'system', content: 'You are a strict reviewer.' }],
+      },
+    });
+    assert.equal(antSystemOnly.isError, true);
+    assert.match(antSystemOnly.content[0].text, /non-system/i);
+    assert.equal(mock.counts.anthropic, anthropicCallsBefore, 'Anthropic system-only call must not hit upstream');
+
+    const geminiCallsBefore = mock.counts.gemini;
+    const gemSystemOnly = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: gemId,
+        model: 'gemini-custom',
+        messages: [{ role: 'system', content: 'You are a strict reviewer.' }],
+      },
+    });
+    assert.equal(gemSystemOnly.isError, true);
+    assert.match(gemSystemOnly.content[0].text, /non-system/i);
+    assert.equal(mock.counts.gemini, geminiCallsBefore, 'Gemini system-only call must not hit upstream');
   } finally {
     await client.close();
     await mock.close();
