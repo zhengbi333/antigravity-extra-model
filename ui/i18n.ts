@@ -1,0 +1,379 @@
+import type { ModalityType, ReasoningEffort } from '../src/types.js';
+
+export type ResolvedLang = 'zh' | 'en';
+
+export interface UiStrings {
+  appTitle: string;
+  loadingConfig: string;
+  dispatchLabel: string;
+  modeAuto: string;
+  modeAutoTitle: string;
+  modeManual: string;
+  modeManualTitle: string;
+  refresh: string;
+  refreshTitle: string;
+  newProvider: string;
+  providersHeading: string;
+  noProvidersSide: string;
+  noProvidersSideHint: string;
+  noProvidersSummary: string;
+  summaryCounts: (providers: number, models: number) => string;
+  modelsCount: (enabled: number, total: number) => string;
+  toggleProviderTitle: string;
+  keySet: (masked: string) => string;
+  keyMissing: string;
+  unsavedChanges: string;
+  testConn: string;
+  testing: string;
+  fetchModels: string;
+  fetching: string;
+  editConn: string;
+  collapseConn: string;
+  addProviderTitle: string;
+  localOnlyHint: string;
+  fieldName: string;
+  fieldNamePlaceholder: string;
+  fieldProtocol: string;
+  protoOpenAI: string;
+  protoAnthropic: string;
+  protoGemini: string;
+  fieldUrl: string;
+  fieldKey: string;
+  keyKeepPlaceholder: (masked: string) => string;
+  keyInputPlaceholder: string;
+  showKey: string;
+  hideKey: string;
+  advancedSummary: (hasKey: boolean) => string;
+  fieldKeyEnv: string;
+  fieldKeyEnvPlaceholder: string;
+  fieldNotes: string;
+  fieldNotesPlaceholder: string;
+  clearSavedKey: string;
+  saveAndFetch: string;
+  savingAndFetching: string;
+  saveOnly: string;
+  saveChanges: string;
+  saving: string;
+  cancel: string;
+  deleteProvider: string;
+  confirmDelete: string;
+  deleting: string;
+  localConfigPath: (path: string) => string;
+  modelsCardTitle: string;
+  modelsHint: (enabled: number, total: number) => string;
+  manualAdd: string;
+  collapseManualAdd: string;
+  enableAll: string;
+  disableAll: string;
+  searchPlaceholder: string;
+  tabAll: (n: number) => string;
+  tabEnabled: (n: number) => string;
+  manualIdPlaceholder: string;
+  manualLabelPlaceholder: string;
+  addAndEnable: string;
+  emptyModels: string;
+  toggleModelTitle: string;
+  removeModelTitle: string;
+  reasoningLabel: string;
+  reasoningBarTitle: string;
+  closeBannerTitle: string;
+  toastLoadFail: (msg: string) => string;
+  toastProviderEnabled: string;
+  toastProviderDisabled: string;
+  toastToggleFail: (msg: string) => string;
+  toastFillNameUrl: string;
+  toastSavedAndFetched: (total: number, added: number, ms: number) => string;
+  toastSavedFetchFail: (msg: string) => string;
+  toastSaved: string;
+  toastSaveFail: (msg: string) => string;
+  toastTestOk: (ms: number, count: number) => string;
+  toastTestFail: (msg: string) => string;
+  toastFetchOk: (total: number, added: number, ms: number) => string;
+  toastDeleted: (name: string) => string;
+  toastDeleteFail: (msg: string) => string;
+  toastEnterModelId: string;
+  toastModelAdded: (id: string) => string;
+  toastAddFail: (msg: string) => string;
+  toastBatchUpdated: (enabled: boolean, count: number) => string;
+  toastBatchFail: (msg: string) => string;
+  toastUpdateFail: (msg: string) => string;
+  toastTierUpdated: (id: string, tierLabel: string) => string;
+  toastTierFail: (msg: string) => string;
+  toastModelRemoved: (id: string) => string;
+  toastRemoveFail: (msg: string) => string;
+  toastModeAuto: string;
+  toastModeManual: string;
+  toastModeFail: (msg: string) => string;
+  defaultProviderName: string;
+  presets: Record<string, string>;
+  modalities: Record<ModalityType, { label: string; title: string }>;
+  tiers: Record<ReasoningEffort, { label: string; title: string }>;
+}
+
+const ZH: UiStrings = {
+  appTitle: '额外模型',
+  loadingConfig: '正在加载配置...',
+  dispatchLabel: '调度',
+  modeAuto: '智能协同',
+  modeAutoTitle: '大型任务与 /swarm 主动派发子代理，auto 档位按难度自适应',
+  modeManual: '仅手动',
+  modeManualTitle: '仅当你明确点名时才调用第三方 API',
+  refresh: '刷新',
+  refreshTitle: '重新加载本地配置',
+  newProvider: '+ 新增渠道',
+  providersHeading: '模型渠道',
+  noProvidersSide: '暂无渠道',
+  noProvidersSideHint: '在右侧填写 URL 与 Key',
+  noProvidersSummary: '未配置渠道',
+  summaryCounts: (p, m) => `${p} 个渠道 · ${m} 个模型已启用`,
+  modelsCount: (en, total) => `${en}/${total} 模型`,
+  toggleProviderTitle: '启停该渠道',
+  keySet: (masked) => `Key ${masked}`,
+  keyMissing: '未配置 Key',
+  unsavedChanges: '● 有未保存修改',
+  testConn: '测试连接',
+  testing: '测试中...',
+  fetchModels: '拉取模型',
+  fetching: '拉取中...',
+  editConn: '编辑连接',
+  collapseConn: '收起配置',
+  addProviderTitle: '新增第三方模型渠道',
+  localOnlyHint: '密钥仅存本地，永远不发给 Gemini',
+  fieldName: '渠道名称',
+  fieldNamePlaceholder: '例如：我的中转站 / DeepSeek',
+  fieldProtocol: '接口协议',
+  protoOpenAI: 'OpenAI 兼容 (/v1/chat/completions)',
+  protoAnthropic: 'Anthropic 原生 (/v1/messages)',
+  protoGemini: 'Gemini 原生 (/v1beta/models)',
+  fieldUrl: 'Base URL',
+  fieldKey: 'API Key',
+  keyKeepPlaceholder: (masked) => `已保存 (${masked})，留空保持不变`,
+  keyInputPlaceholder: '输入 API Key',
+  showKey: '显示',
+  hideKey: '隐藏',
+  advancedSummary: (hasKey) => `高级选项（环境变量 Key / 备注${hasKey ? ' / 清空密钥' : ''}）`,
+  fieldKeyEnv: '环境变量名（可选）',
+  fieldKeyEnvPlaceholder: '如 DEEPSEEK_API_KEY',
+  fieldNotes: '备注（可选）',
+  fieldNotesPlaceholder: '用途或额度说明',
+  clearSavedKey: '保存时清空当前已保存的 API Key',
+  saveAndFetch: '保存并拉取模型',
+  savingAndFetching: '保存并拉取中...',
+  saveOnly: '仅保存',
+  saveChanges: '保存更改',
+  saving: '保存中...',
+  cancel: '取消',
+  deleteProvider: '删除渠道',
+  confirmDelete: '确认删除渠道',
+  deleting: '删除中...',
+  localConfigPath: (p) => `本地配置：${p}`,
+  modelsCardTitle: '可用模型与能力设置',
+  modelsHint: (en, total) =>
+    `已启用 ${en} / 共 ${total} 个（已启用模型自动置顶，点亮「推理」可配置思考档位）`,
+  manualAdd: '+ 手动添加',
+  collapseManualAdd: '收起添加',
+  enableAll: '全启用',
+  disableAll: '全停用',
+  searchPlaceholder: '搜索模型 ID、名称、模态或档位...',
+  tabAll: (n) => `全部 (${n})`,
+  tabEnabled: (n) => `已启用 (${n})`,
+  manualIdPlaceholder: '模型 ID（如 gpt-4o / claude-sonnet-4-5 / deepseek-reasoner）',
+  manualLabelPlaceholder: '显示备注（可选）',
+  addAndEnable: '添加并启用',
+  emptyModels: '暂无匹配模型。可以点击上方「拉取模型」自动同步，或点击「+ 手动添加」。',
+  toggleModelTitle: '启停此模型（启用后 Gemini 才可见并调度）',
+  removeModelTitle: '移除此模型',
+  reasoningLabel: '推理档位',
+  reasoningBarTitle: '为该模型设置默认推理档位（调用时自动生效）',
+  closeBannerTitle: '关闭提示',
+  toastLoadFail: (m) => `加载配置失败：${m}`,
+  toastProviderEnabled: '已启用渠道',
+  toastProviderDisabled: '已停用渠道',
+  toastToggleFail: (m) => `切换失败：${m}`,
+  toastFillNameUrl: '请填写渠道名称和 Base URL',
+  toastSavedAndFetched: (total, added, ms) =>
+    `渠道已保存，已自动拉取 ${total} 个模型（新增 ${added} 个，耗时 ${ms}ms）。请在下方开启需要调用的模型。`,
+  toastSavedFetchFail: (m) => `渠道已保存，但自动拉取模型失败：${m}（可手动添加模型或检查 URL/Key）`,
+  toastSaved: '渠道配置已保存到本地',
+  toastSaveFail: (m) => `保存失败：${m}`,
+  toastTestOk: (ms, count) => `连接成功 (${ms}ms)，远端返回 ${count} 个模型`,
+  toastTestFail: (m) => `连接测试失败：${m}`,
+  toastFetchOk: (total, added, ms) => `拉取成功：远端共 ${total} 个模型（新增 ${added} 个，耗时 ${ms}ms）`,
+  toastDeleted: (name) => `已删除渠道「${name}」`,
+  toastDeleteFail: (m) => `删除失败：${m}`,
+  toastEnterModelId: '请输入模型 ID',
+  toastModelAdded: (id) => `已添加并启用 ${id}`,
+  toastAddFail: (m) => `添加失败：${m}`,
+  toastBatchUpdated: (en, count) => `已${en ? '启用' : '停用'} ${count} 个模型`,
+  toastBatchFail: (m) => `批量操作失败：${m}`,
+  toastUpdateFail: (m) => `更新失败：${m}`,
+  toastTierUpdated: (id, label) => `${id} 推理档位已设为「${label}」`,
+  toastTierFail: (m) => `更新推理档位失败：${m}`,
+  toastModelRemoved: (id) => `已移除模型 ${id}`,
+  toastRemoveFail: (m) => `移除失败：${m}`,
+  toastModeAuto: '已切至「智能协同」：大型任务与 /swarm 将自动协同已启用模型并自适应思考强度',
+  toastModeManual: '已切至「仅手动」：仅在你明确指定时才调用第三方 API',
+  toastModeFail: (m) => `切换调度策略失败：${m}`,
+  defaultProviderName: '我的中转站',
+  presets: {
+    relay: 'OpenAI 中转站',
+    deepseek: 'DeepSeek',
+    openrouter: 'OpenRouter',
+    openai: 'OpenAI',
+    anthropic: 'Anthropic',
+    gemini: 'Gemini 原生',
+    ollama: 'Ollama',
+  },
+  modalities: {
+    text: { label: '文本', title: '文本对话与代码生成' },
+    vision: { label: '视觉', title: '支持识图（可向模型传入本地图片）' },
+    reasoning: { label: '推理', title: '支持深度思考 / 可配置推理档位' },
+    tools: { label: '工具', title: '支持 Function Calling 能力标注' },
+    long_context: { label: '长文本', title: '128K+ 长上下文' },
+    image_gen: { label: '生图', title: '图像生成能力标注' },
+  },
+  tiers: {
+    auto: { label: '智能/默认', title: '智能协同模式下按任务复杂度自动选档；仅手动模式下跟随上游默认' },
+    none: { label: '关', title: '锁定关闭深度思考（极速模式）' },
+    low: { label: '低', title: '锁定轻度推理（较低思考预算）' },
+    medium: { label: '中', title: '锁定均衡推理' },
+    high: { label: '高', title: '锁定深度推理' },
+    xhigh: { label: '超高', title: '锁定最高思考档位 / 最大预算' },
+  },
+};
+
+const EN: UiStrings = {
+  appTitle: 'Extra Model',
+  loadingConfig: 'Loading configuration...',
+  dispatchLabel: 'Dispatch',
+  modeAuto: 'Auto',
+  modeAutoTitle: 'Auto-collaborate on complex tasks & /swarm; adaptive reasoning effort on auto tier',
+  modeManual: 'Manual',
+  modeManualTitle: 'Invoke third-party models only when explicitly requested',
+  refresh: 'Refresh',
+  refreshTitle: 'Reload local configuration',
+  newProvider: '+ Add Provider',
+  providersHeading: 'Providers',
+  noProvidersSide: 'No providers yet',
+  noProvidersSideHint: 'Add a Base URL & API key on the right',
+  noProvidersSummary: 'No providers configured',
+  summaryCounts: (p, m) => `${p} provider${p === 1 ? '' : 's'} · ${m} model${m === 1 ? '' : 's'} enabled`,
+  modelsCount: (en, total) => `${en}/${total} models`,
+  toggleProviderTitle: 'Enable or disable this provider',
+  keySet: (masked) => `Key ${masked}`,
+  keyMissing: 'No Key',
+  unsavedChanges: '● Unsaved changes',
+  testConn: 'Test',
+  testing: 'Testing...',
+  fetchModels: 'Fetch Models',
+  fetching: 'Fetching...',
+  editConn: 'Edit',
+  collapseConn: 'Collapse',
+  addProviderTitle: 'Add Third-Party Provider',
+  localOnlyHint: 'Keys stay local and are never exposed to Gemini',
+  fieldName: 'Provider Name',
+  fieldNamePlaceholder: 'e.g. My Relay / DeepSeek / OpenRouter',
+  fieldProtocol: 'Protocol',
+  protoOpenAI: 'OpenAI Compatible (/v1/chat/completions)',
+  protoAnthropic: 'Anthropic Native (/v1/messages)',
+  protoGemini: 'Gemini Native (/v1beta/models)',
+  fieldUrl: 'Base URL',
+  fieldKey: 'API Key',
+  keyKeepPlaceholder: (masked) => `Saved (${masked}) — leave blank to keep`,
+  keyInputPlaceholder: 'Enter API Key',
+  showKey: 'Show',
+  hideKey: 'Hide',
+  advancedSummary: (hasKey) => `Advanced (Env Var Key / Notes${hasKey ? ' / Clear Key' : ''})`,
+  fieldKeyEnv: 'Environment Variable Name (optional)',
+  fieldKeyEnvPlaceholder: 'e.g. DEEPSEEK_API_KEY',
+  fieldNotes: 'Notes (optional)',
+  fieldNotesPlaceholder: 'Purpose or quota notes',
+  clearSavedKey: 'Clear saved API key on save',
+  saveAndFetch: 'Save & Fetch Models',
+  savingAndFetching: 'Saving & Fetching...',
+  saveOnly: 'Save Only',
+  saveChanges: 'Save Changes',
+  saving: 'Saving...',
+  cancel: 'Cancel',
+  deleteProvider: 'Delete Provider',
+  confirmDelete: 'Confirm Delete',
+  deleting: 'Deleting...',
+  localConfigPath: (p) => `Local config: ${p}`,
+  modelsCardTitle: 'Models & Capabilities',
+  modelsHint: (en, total) =>
+    `${en} enabled / ${total} total (enabled models pinned to top; enable Reasoning to set thinking tier)`,
+  manualAdd: '+ Add Model',
+  collapseManualAdd: 'Hide Form',
+  enableAll: 'Enable All',
+  disableAll: 'Disable All',
+  searchPlaceholder: 'Search model ID, label, modality, or tier...',
+  tabAll: (n) => `All (${n})`,
+  tabEnabled: (n) => `Enabled (${n})`,
+  manualIdPlaceholder: 'Model ID (e.g. gpt-4o / claude-sonnet-4-5 / deepseek-reasoner)',
+  manualLabelPlaceholder: 'Display label (optional)',
+  addAndEnable: 'Add & Enable',
+  emptyModels: 'No matching models. Click "Fetch Models" above or "+ Add Model" manually.',
+  toggleModelTitle: 'Toggle availability for Gemini',
+  removeModelTitle: 'Remove this model',
+  reasoningLabel: 'Reasoning',
+  reasoningBarTitle: 'Default reasoning tier for this model',
+  closeBannerTitle: 'Dismiss',
+  toastLoadFail: (m) => `Failed to load config: ${m}`,
+  toastProviderEnabled: 'Provider enabled',
+  toastProviderDisabled: 'Provider disabled',
+  toastToggleFail: (m) => `Toggle failed: ${m}`,
+  toastFillNameUrl: 'Please enter a Provider Name and Base URL',
+  toastSavedAndFetched: (total, added, ms) =>
+    `Saved and fetched ${total} models (${added} new, ${ms}ms). Toggle models below to expose them to Gemini.`,
+  toastSavedFetchFail: (m) => `Saved provider, but fetching models failed: ${m}`,
+  toastSaved: 'Provider saved locally',
+  toastSaveFail: (m) => `Save failed: ${m}`,
+  toastTestOk: (ms, count) => `Connected (${ms}ms) — ${count} remote models available`,
+  toastTestFail: (m) => `Connection test failed: ${m}`,
+  toastFetchOk: (total, added, ms) => `Fetched ${total} models (${added} new, ${ms}ms)`,
+  toastDeleted: (name) => `Deleted provider "${name}"`,
+  toastDeleteFail: (m) => `Delete failed: ${m}`,
+  toastEnterModelId: 'Please enter a model ID',
+  toastModelAdded: (id) => `Added and enabled ${id}`,
+  toastAddFail: (m) => `Add failed: ${m}`,
+  toastBatchUpdated: (en, count) => `${en ? 'Enabled' : 'Disabled'} ${count} model${count === 1 ? '' : 's'}`,
+  toastBatchFail: (m) => `Batch update failed: ${m}`,
+  toastUpdateFail: (m) => `Update failed: ${m}`,
+  toastTierUpdated: (id, label) => `${id} reasoning tier set to "${label}"`,
+  toastTierFail: (m) => `Failed to update reasoning tier: ${m}`,
+  toastModelRemoved: (id) => `Removed model ${id}`,
+  toastRemoveFail: (m) => `Remove failed: ${m}`,
+  toastModeAuto: 'Switched to Auto: complex tasks & /swarm may dispatch enabled models with adaptive effort',
+  toastModeManual: 'Switched to Manual: third-party APIs are called only when explicitly requested',
+  toastModeFail: (m) => `Failed to switch dispatch mode: ${m}`,
+  defaultProviderName: 'My OpenAI Relay',
+  presets: {
+    relay: 'OpenAI Relay',
+    deepseek: 'DeepSeek',
+    openrouter: 'OpenRouter',
+    openai: 'OpenAI',
+    anthropic: 'Anthropic',
+    gemini: 'Gemini Native',
+    ollama: 'Ollama',
+  },
+  modalities: {
+    text: { label: 'Text', title: 'Text generation & coding' },
+    vision: { label: 'Vision', title: 'Image / multimodal input' },
+    reasoning: { label: 'Reasoning', title: 'Extended thinking / configurable effort tiers' },
+    tools: { label: 'Tools', title: 'Function calling capability tag' },
+    long_context: { label: 'Long Ctx', title: '128K+ context window' },
+    image_gen: { label: 'Image Gen', title: 'Image generation capability tag' },
+  },
+  tiers: {
+    auto: { label: 'Auto', title: 'Adaptive by task complexity in Auto mode; upstream default in Manual mode' },
+    none: { label: 'Off', title: 'Lock thinking off (fastest)' },
+    low: { label: 'Low', title: 'Lock low reasoning effort' },
+    medium: { label: 'Med', title: 'Lock medium reasoning effort' },
+    high: { label: 'High', title: 'Lock high reasoning effort' },
+    xhigh: { label: 'Max', title: 'Lock maximum reasoning effort (xhigh)' },
+  },
+};
+
+export function getStrings(lang: ResolvedLang): UiStrings {
+  return lang === 'en' ? EN : ZH;
+}

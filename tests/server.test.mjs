@@ -1,0 +1,331 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const serverEntry = path.join(rootDir, 'dist', 'server.mjs');
+
+async function startMockUpstream() {
+  const server = http.createServer(async (req, res) => {
+    const url = req.url || '/';
+    let bodyText = '';
+    for await (const chunk of req) {
+      bodyText += chunk;
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+
+    if (req.method === 'GET' && url.startsWith('/v1/models')) {
+      assert.equal(req.headers.authorization, 'Bearer test-openai-secret');
+      res.end(
+        JSON.stringify({
+          data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-reasoner' }],
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.startsWith('/v1/chat/completions')) {
+      const payload = JSON.parse(bodyText);
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:${payload.messages.at(-1).content}`,
+                reasoning_content: 'mock-thought',
+              },
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url === '/v1/messages') {
+      assert.equal(req.headers['x-api-key'], 'test-anthropic-secret');
+      const payload = JSON.parse(bodyText);
+      res.end(
+        JSON.stringify({
+          stop_reason: 'end_turn',
+          content: [
+            {
+              type: 'text',
+              text: `anthropic-ok:${payload.model}:budget=${payload.thinking?.budget_tokens ?? 'none'}:max=${payload.max_tokens}`,
+            },
+          ],
+          usage: { input_tokens: 8, output_tokens: 4 },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.includes('/v1beta/models/')) {
+      assert.equal(req.headers['x-goog-api-key'], 'test-gemini-secret');
+      const payload = JSON.parse(bodyText);
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: `gemini-ok:budget=${payload.generationConfig?.thinkingConfig?.thinkingBudget ?? 'unset'}`,
+                  },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
+        }),
+      );
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: { message: `Unhandled route: ${req.method} ${url}` } }));
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protocol dispatch, and clean shutdown', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-model-test-'));
+  const mock = await startMockUpstream();
+
+  const transport = new StdioClientTransport({
+    command: 'node',
+    args: [serverEntry, `--data-dir=${tmpDir}`],
+  });
+  const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
+
+  try {
+    await client.connect(transport);
+
+    // 1. Verify UI resource conforms to Antigravity MCP Apps requirements
+    const resources = await client.listResources();
+    const uiRes = resources.resources.find((r) => r.uri === 'ui://extra-model/app.html');
+    assert.ok(uiRes, 'ui://extra-model/app.html should be listed');
+    assert.equal(uiRes.mimeType, 'text/html;profile=mcp-app');
+
+    const readUi = await client.readResource({ uri: 'ui://extra-model/app.html' });
+    assert.ok(readUi.contents[0].text.length > 500, 'app.html should be non-empty');
+    assert.ok(Buffer.byteLength(readUi.contents[0].text, 'utf8') < 10 * 1024 * 1024);
+
+    // 2. Verify tool metadata & visibility separation
+    const toolsList = await client.listTools();
+    const managerTool = toolsList.tools.find((t) => t.name === 'open_extra_model_manager');
+    assert.ok(managerTool?._meta?.ui?.resourceUri === 'ui://extra-model/app.html');
+    assert.ok(Array.isArray(managerTool?._meta?.['com.google.antigravity/ui']?.entrypoints));
+
+    const saveTool = toolsList.tools.find((t) => t.name === 'app_save_provider');
+    assert.deepEqual(saveTool?._meta?.ui?.visibility, ['app']);
+
+    // Verify default dispatchMode is 'auto' and language is 'auto', and both can be toggled cleanly
+    const initialAppState = await client.callTool({ name: 'app_get_state', arguments: {} });
+    assert.equal(initialAppState.structuredContent.dispatchMode, 'auto');
+    assert.equal(initialAppState.structuredContent.language, 'auto');
+
+    await client.callTool({
+      name: 'app_set_language',
+      arguments: { language: 'en' },
+    });
+    const enState = await client.callTool({ name: 'app_get_state', arguments: {} });
+    assert.equal(enState.structuredContent.language, 'en');
+
+    await client.callTool({
+      name: 'app_set_language',
+      arguments: { language: 'auto' },
+    });
+
+    await client.callTool({
+      name: 'app_set_dispatch_mode',
+      arguments: { dispatchMode: 'manual' },
+    });
+    const manualList = await client.callTool({ name: 'list_extra_models', arguments: {} });
+    assert.equal(manualList.structuredContent.dispatchMode, 'manual');
+
+    await client.callTool({
+      name: 'app_set_dispatch_mode',
+      arguments: { dispatchMode: 'auto' },
+    });
+
+    // 3. Save OpenAI, Anthropic, and Gemini providers via app-only tool
+    const saveOpenAI = await client.callTool({
+      name: 'app_save_provider',
+      arguments: {
+        name: 'Mock OpenAI',
+        protocol: 'openai',
+        baseUrl: `${mock.baseUrl}/v1?secret_param=should_be_stripped`,
+        apiKey: 'test-openai-secret',
+        enabled: true,
+      },
+    });
+    const openaiId = saveOpenAI.structuredContent.savedProviderId;
+    assert.ok(openaiId);
+
+    // Ensure key is masked in app_get_state and never raw
+    const appState = await client.callTool({ name: 'app_get_state', arguments: {} });
+    const rawStateText = JSON.stringify(appState);
+    assert.ok(!rawStateText.includes('test-openai-secret'), 'app_get_state must not echo raw API key');
+
+    // 4. Auto-fetch models & verify newly fetched models default to disabled
+    const fetched = await client.callTool({
+      name: 'app_fetch_models',
+      arguments: { id: openaiId },
+    });
+    assert.equal(fetched.isError, undefined, JSON.stringify(fetched));
+    assert.equal(fetched.structuredContent.fetchedCount, 2);
+    assert.equal(fetched.structuredContent.added, 2);
+
+    const emptyVisible = await client.callTool({ name: 'list_extra_models', arguments: {} });
+    assert.equal(emptyVisible.structuredContent.providers.length, 0);
+
+    // Disabled model call must fail
+    const disabledCall = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: openaiId, model: 'gpt-4o-mini', prompt: 'hi' },
+    });
+    assert.equal(disabledCall.isError, true);
+
+    // 5. Enable gpt-4o-mini with text + reasoning (high tier) & verify vision guard + default reasoning tier
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: openaiId,
+        model: {
+          id: 'gpt-4o-mini',
+          label: 'GPT-4o Mini',
+          enabled: true,
+          modalities: ['text', 'reasoning'],
+          reasoningEffort: 'high',
+        },
+      },
+    });
+
+    const visibleList = await client.callTool({ name: 'list_extra_models', arguments: {} });
+    const visibleText = JSON.stringify(visibleList);
+    assert.ok(!visibleText.includes('test-openai-secret'), 'list_extra_models must never leak API key');
+    assert.ok(!visibleText.includes('should_be_stripped'), 'list_extra_models must strip query params');
+    assert.ok(visibleList.content[0].text.includes('Dispatch policy: auto'), 'list_extra_models should surface dispatch policy');
+    assert.ok(visibleList.content[0].text.includes('reasoning=high (user-locked)'), 'list_extra_models should surface locked reasoning tier');
+
+    const visionBlocked = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-4o-mini',
+        prompt: 'look',
+        imagePaths: ['data:image/png;base64,AAAA'],
+      },
+    });
+    assert.equal(visionBlocked.isError, true);
+
+    // Call enabled OpenAI model without explicit reasoningEffort -> inherits model default 'high'
+    const openaiRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: 'Mock OpenAI', model: 'gpt-4o-mini', prompt: 'hello' },
+    });
+    assert.equal(openaiRes.isError, undefined);
+    assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:hello'));
+    assert.ok(openaiRes.content[0].text.includes('mock-thought'));
+
+    // 6. Test Anthropic & Gemini protocols with configured default reasoningEffort
+    const saveAnthropic = await client.callTool({
+      name: 'app_save_provider',
+      arguments: {
+        name: 'Mock Anthropic',
+        protocol: 'anthropic',
+        baseUrl: mock.baseUrl,
+        apiKey: 'test-anthropic-secret',
+        enabled: true,
+      },
+    });
+    const antId = saveAnthropic.structuredContent.savedProviderId;
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: antId,
+        model: {
+          id: 'claude-sonnet',
+          enabled: true,
+          modalities: ['text', 'vision', 'reasoning'],
+          reasoningEffort: 'medium',
+        },
+      },
+    });
+    const antRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: antId, model: 'claude-sonnet', prompt: 'hi' },
+    });
+    assert.ok(antRes.content[0].text.includes('anthropic-ok:claude-sonnet:budget=8192:max=10240'));
+
+    const saveGemini = await client.callTool({
+      name: 'app_save_provider',
+      arguments: {
+        name: 'Mock Gemini',
+        protocol: 'gemini',
+        baseUrl: mock.baseUrl,
+        apiKey: 'test-gemini-secret',
+        enabled: true,
+      },
+    });
+    const gemId = saveGemini.structuredContent.savedProviderId;
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: gemId,
+        model: {
+          id: 'gemini-custom',
+          enabled: true,
+          modalities: ['text', 'reasoning'],
+          reasoningEffort: 'low',
+        },
+      },
+    });
+    const gemRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: gemId, model: 'gemini-custom', prompt: 'hi' },
+    });
+    assert.ok(gemRes.content[0].text.includes('gemini-ok:budget=2048'));
+  } finally {
+    await client.close();
+    await mock.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Server exits cleanly on stdin EOF without leaving orphan process', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-model-eof-'));
+  try {
+    const child = spawn('node', [serverEntry, `--data-dir=${tmpDir}`], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const exitPromise = new Promise((resolve) => {
+      child.on('exit', (code) => resolve(code));
+    });
+    child.stdin.end();
+    const exitCode = await Promise.race([
+      exitPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Process did not exit on EOF')), 3000)),
+    ]);
+    assert.equal(exitCode, 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

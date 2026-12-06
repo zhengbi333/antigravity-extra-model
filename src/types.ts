@@ -1,0 +1,143 @@
+/**
+ * Supported upstream API protocols for third-party model providers.
+ */
+export type ProtocolType = 'openai' | 'anthropic' | 'gemini';
+
+/**
+ * Capability / modality tags configurable per model.
+ */
+export type ModalityType =
+  | 'text'
+  | 'vision'
+  | 'reasoning'
+  | 'tools'
+  | 'long_context'
+  | 'image_gen';
+
+export const ALL_MODALITIES: readonly ModalityType[] = [
+  'text',
+  'vision',
+  'reasoning',
+  'tools',
+  'long_context',
+  'image_gen',
+] as const;
+
+/**
+ * Configurable default reasoning / thinking tier per model.
+ * - 'auto': do not force a reasoning parameter; follow upstream model defaults
+ * - 'none': disable reasoning/thinking when supported
+ * - 'low' | 'medium' | 'high' | 'xhigh': reasoning depth tiers
+ */
+export type ReasoningEffort = 'auto' | 'none' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export const ALL_REASONING_EFFORTS: readonly ReasoningEffort[] = [
+  'auto',
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const;
+
+export interface ModelConfig {
+  id: string;
+  label: string;
+  enabled: boolean;
+  modalities: ModalityType[];
+  reasoningEffort?: ReasoningEffort;
+  contextWindow?: number;
+  notes?: string;
+}
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  protocol: ProtocolType;
+  baseUrl: string;
+  apiKey?: string;
+  apiKeyEnv?: string;
+  enabled: boolean;
+  notes?: string;
+  models: ModelConfig[];
+  lastFetchedAt?: string;
+  updatedAt: string;
+}
+
+export type DispatchMode = 'auto' | 'manual';
+
+export const ALL_DISPATCH_MODES: readonly DispatchMode[] = ['auto', 'manual'] as const;
+
+export type UiLanguage = 'auto' | 'zh' | 'en';
+
+export const ALL_UI_LANGUAGES: readonly UiLanguage[] = ['auto', 'zh', 'en'] as const;
+
+export interface StoreData {
+  version: 1;
+  dispatchMode: DispatchMode;
+  language: UiLanguage;
+  providers: ProviderConfig[];
+}
+
+export interface AppModelView extends ModelConfig {}
+
+export interface AppProviderView {
+  id: string;
+  name: string;
+  protocol: ProtocolType;
+  baseUrl: string;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  apiKeyEnv: string;
+  enabled: boolean;
+  notes: string;
+  models: AppModelView[];
+  lastFetchedAt?: string;
+  updatedAt: string;
+}
+
+export interface SanitizedModelView {
+  id: string;
+  label: string;
+  enabled: boolean;
+  modalities: ModalityType[];
+  reasoningEffort?: ReasoningEffort;
+  contextWindow?: number;
+  notes?: string;
+}
+
+export interface SanitizedProviderView {
+  id: string;
+  name: string;
+  protocol: ProtocolType;
+  baseUrl: string;
+  enabled: boolean;
+  models: SanitizedModelView[];
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface CallExtraModelParams {
+  prompt?: string;
+  messages?: ChatMessage[];
+  systemPrompt?: string;
+  imagePaths?: string[];
+  temperature?: number;
+  maxTokens?: number;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface InvokeModelResult {
+  text: string;
+  reasoning?: string;
+  finishReason?: string;
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+  latencyMs: number;
+}

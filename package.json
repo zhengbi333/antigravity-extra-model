@@ -1,0 +1,24 @@
+{
+  "name": "extra-model-antigravity-plugin",
+  "version": "0.3.0",
+  "description": "Antigravity MCP App plugin to configure and call custom third-party LLM endpoints (OpenAI-compatible, Anthropic, Gemini) with local API key isolation, auto model discovery, modality & reasoning tier management, and bilingual UI.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "install-plugin": "node scripts/install-plugin.mjs",
+    "package-release": "node scripts/package-release.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.24.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Extra Model · 额外模型</title>
+    <!-- __INLINE_STYLE__ -->
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="app-title">额外模型</h1>
+          <span id="summary-pill" class="status-pill">
+            <span class="status-dot"></span>
+            <span id="summary-text">Loading...</span>
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <div class="policy-switch">
+            <span id="policy-label" class="policy-label">调度</span>
+            <div class="segmented" role="group" aria-label="Dispatch Mode">
+              <button id="btn-mode-auto" type="button" class="seg-btn active">智能协同</button>
+              <button id="btn-mode-manual" type="button" class="seg-btn">仅手动</button>
+            </div>
+          </div>
+          <button id="btn-lang-toggle" type="button" class="btn btn-secondary btn-sm" title="Switch language / 切换中英文">EN</button>
+          <button id="btn-refresh" type="button" class="btn btn-ghost">刷新</button>
+          <button id="btn-new-provider" type="button" class="btn btn-primary">+ 新增渠道</button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <main class="workspace">
+        <aside class="sidebar">
+          <div class="sidebar-header">
+            <span id="sidebar-title" class="section-label">模型渠道</span>
+            <span id="provider-count" class="count-pill">0</span>
+          </div>
+          <div id="provider-list" class="provider-list"></div>
+        </aside>
+
+        <section class="detail-pane">
+          <div id="provider-section"></div>
+          <div id="models-section"></div>
+        </section>
+      </main>
+    </div>
+    <!-- __INLINE_SCRIPT__ -->
+  </body>
+</html>

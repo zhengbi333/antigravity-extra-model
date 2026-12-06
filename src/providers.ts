@@ -1,0 +1,557 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  CallExtraModelParams,
+  ChatMessage,
+  InvokeModelResult,
+  ProtocolType,
+  ProviderConfig,
+  ReasoningEffort,
+} from './types.js';
+
+const REASONING_BUDGET_TOKENS: Record<Exclude<ReasoningEffort, 'auto' | 'none'>, number> = {
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 32768,
+};
+import { resolveProviderApiKey } from './store.js';
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
+const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+interface ResolvedImage {
+  mimeType: string;
+  base64: string;
+}
+
+/**
+ * Validates and normalizes an upstream base URL (HTTP/HTTPS only).
+ */
+export function normalizeBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid Base URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}". Only http: and https: are allowed.`);
+  }
+  return rawUrl.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Builds an endpoint URL without duplicating version prefixes like /v1 or /v1beta.
+ */
+export function buildEndpointUrl(baseUrl: string, protocol: ProtocolType, suffix: string): string {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+  const parsed = new URL(cleanBase);
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const [suffixPath, suffixQuery] = suffix.split('?');
+  const normalizedSuffixPath = suffixPath.startsWith('/') ? suffixPath : `/${suffixPath}`;
+
+  if (protocol === 'gemini') {
+    parsed.pathname = /\/v1(beta|alpha)?$/i.test(cleanPath)
+      ? `${cleanPath}${normalizedSuffixPath}`
+      : `${cleanPath}/v1beta${normalizedSuffixPath}`;
+  } else {
+    parsed.pathname = /\/v\d+(alpha|beta)?$/i.test(cleanPath)
+      ? `${cleanPath}${normalizedSuffixPath}`
+      : `${cleanPath}/v1${normalizedSuffixPath}`;
+  }
+
+  if (suffixQuery) {
+    const extraParams = new URLSearchParams(suffixQuery);
+    for (const [k, v] of extraParams.entries()) {
+      if (!parsed.searchParams.has(k)) {
+        parsed.searchParams.set(k, v);
+      }
+    }
+  }
+  return parsed.toString();
+}
+
+function redactErrorText(text: string, secret: string): string {
+  if (!secret) return text;
+  return text.split(secret).join('[REDACTED]');
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  secretToRedact: string,
+): Promise<{ ok: boolean; status: number; data: unknown; rawText: string }> {
+  const response = await fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const rawText = await response.text();
+  let data: unknown = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const safeBody = redactErrorText(rawText.slice(0, 600), secretToRedact);
+    const extracted =
+      (data as { error?: { message?: string }; message?: string } | null)?.error?.message ??
+      (data as { message?: string } | null)?.message;
+    const msg = extracted ? redactErrorText(String(extracted), secretToRedact) : safeBody || response.statusText;
+    return { ok: false, status: response.status, data, rawText: msg };
+  }
+  return { ok: true, status: response.status, data, rawText };
+}
+
+function buildAuthHeaders(protocol: ProtocolType, apiKey: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (protocol === 'openai') {
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+  } else if (protocol === 'anthropic') {
+    if (apiKey) headers['x-api-key'] = apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+  } else if (protocol === 'gemini') {
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
+  }
+  return headers;
+}
+
+/**
+ * Fetches available model IDs from an upstream OpenAI, Anthropic, or Gemini endpoint.
+ */
+export async function fetchProviderModels(
+  provider: Pick<ProviderConfig, 'protocol' | 'baseUrl' | 'apiKey' | 'apiKeyEnv'>,
+): Promise<{ models: Array<{ id: string; label?: string }>; latencyMs: number }> {
+  const apiKey = resolveProviderApiKey(provider);
+  const startedAt = Date.now();
+  const headers = buildAuthHeaders(provider.protocol, apiKey);
+
+  const endpoint =
+    provider.protocol === 'gemini'
+      ? buildEndpointUrl(provider.baseUrl, 'gemini', '/models?pageSize=200')
+      : buildEndpointUrl(provider.baseUrl, provider.protocol, '/models');
+
+  const res = await fetchJsonWithTimeout(
+    endpoint,
+    { method: 'GET', headers },
+    DEFAULT_FETCH_TIMEOUT_MS,
+    apiKey,
+  );
+  const latencyMs = Date.now() - startedAt;
+
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+  }
+
+  const parsed = res.data as Record<string, unknown> | null;
+  const models: Array<{ id: string; label?: string }> = [];
+
+  if (provider.protocol === 'gemini') {
+    const list = Array.isArray(parsed?.models) ? parsed.models : [];
+    for (const item of list) {
+      const rec = item as { name?: string; displayName?: string };
+      if (typeof rec.name === 'string' && rec.name.trim()) {
+        const cleanId = rec.name.replace(/^models\//, '').trim();
+        models.push({ id: cleanId, label: rec.displayName?.trim() || cleanId });
+      }
+    }
+  } else {
+    const list = Array.isArray(parsed?.data)
+      ? parsed.data
+      : Array.isArray(parsed?.models)
+        ? parsed.models
+        : [];
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) {
+        models.push({ id: item.trim() });
+      } else if (item && typeof item === 'object') {
+        const rec = item as { id?: string; display_name?: string; name?: string };
+        const id = (rec.id ?? rec.name ?? '').trim();
+        if (id) {
+          models.push({ id, label: rec.display_name?.trim() || id });
+        }
+      }
+    }
+  }
+
+  // Deduplicate while preserving order.
+  const seen = new Set<string>();
+  const deduped: Array<{ id: string; label?: string }> = [];
+  for (const m of models) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id);
+      deduped.push(m);
+    }
+  }
+
+  return { models: deduped, latencyMs };
+}
+
+/**
+ * Tests connectivity against a provider without mutating stored models.
+ */
+export async function testProviderConnection(
+  provider: Pick<ProviderConfig, 'protocol' | 'baseUrl' | 'apiKey' | 'apiKeyEnv'>,
+): Promise<{ ok: boolean; latencyMs: number; modelCount: number; message: string }> {
+  const startedAt = Date.now();
+  try {
+    const { models, latencyMs } = await fetchProviderModels(provider);
+    return {
+      ok: true,
+      latencyMs,
+      modelCount: models.length,
+      message: `连接成功 (${latencyMs}ms)，远端返回 ${models.length} 个模型`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      modelCount: 0,
+      message: (err as Error).message,
+    };
+  }
+}
+
+async function resolveImages(imagePaths?: string[]): Promise<ResolvedImage[]> {
+  if (!imagePaths || imagePaths.length === 0) return [];
+  const results: ResolvedImage[] = [];
+
+  for (const item of imagePaths) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith('data:image/')) {
+      const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(trimmed);
+      if (!match) {
+        throw new Error('Invalid base64 data URL for image');
+      }
+      results.push({ mimeType: match[1], base64: match[2] });
+      continue;
+    }
+
+    const resolvedPath = path.resolve(trimmed);
+    const ext = path.extname(resolvedPath).toLowerCase();
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (!mimeType) {
+      throw new Error(`Unsupported image extension "${ext}". Supported: png, jpg, jpeg, webp, gif.`);
+    }
+    const stat = await fs.stat(resolvedPath);
+    if (!stat.isFile()) {
+      throw new Error(`Image path is not a file: ${resolvedPath}`);
+    }
+    if (stat.size > MAX_IMAGE_BYTES) {
+      throw new Error(`Image "${resolvedPath}" exceeds 10 MiB limit`);
+    }
+    const buf = await fs.readFile(resolvedPath);
+    results.push({ mimeType, base64: buf.toString('base64') });
+  }
+
+  return results;
+}
+
+function normalizeMessages(params: CallExtraModelParams): ChatMessage[] {
+  const list: ChatMessage[] = [];
+  if (Array.isArray(params.messages)) {
+    for (const msg of params.messages) {
+      if (msg && typeof msg.content === 'string' && msg.content.trim()) {
+        list.push({ role: msg.role, content: msg.content });
+      }
+    }
+  }
+  if (params.prompt && params.prompt.trim()) {
+    list.push({ role: 'user', content: params.prompt });
+  }
+  if (list.length === 0) {
+    throw new Error('Either "prompt" or non-empty "messages" must be provided.');
+  }
+  return list;
+}
+
+function extractOpenAITextContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part) {
+          return String((part as { text?: unknown }).text ?? '');
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+/**
+ * Invokes an enabled model on a configured upstream provider.
+ */
+export async function invokeExtraModel(
+  provider: ProviderConfig,
+  modelId: string,
+  params: CallExtraModelParams,
+): Promise<InvokeModelResult> {
+  const apiKey = resolveProviderApiKey(provider);
+  const headers = buildAuthHeaders(provider.protocol, apiKey);
+  const messages = normalizeMessages(params);
+  const images = await resolveImages(params.imagePaths);
+  const startedAt = Date.now();
+
+  if (provider.protocol === 'openai') {
+    const endpoint = buildEndpointUrl(provider.baseUrl, 'openai', '/chat/completions');
+    const payloadMessages: Array<Record<string, unknown>> = [];
+
+    if (params.systemPrompt?.trim()) {
+      payloadMessages.push({ role: 'system', content: params.systemPrompt.trim() });
+    }
+
+    const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
+    const attachIdx = lastUserIdx >= 0 ? messages.length - 1 - lastUserIdx : -1;
+
+    messages.forEach((msg, idx) => {
+      if (idx === attachIdx && images.length > 0) {
+        const parts: Array<Record<string, unknown>> = [{ type: 'text', text: msg.content }];
+        for (const img of images) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          });
+        }
+        payloadMessages.push({ role: msg.role, content: parts });
+      } else {
+        payloadMessages.push({ role: msg.role, content: msg.content });
+      }
+    });
+
+    const body: Record<string, unknown> = {
+      model: modelId,
+      messages: payloadMessages,
+    };
+    if (typeof params.temperature === 'number') body.temperature = params.temperature;
+    if (typeof params.maxTokens === 'number') body.max_tokens = params.maxTokens;
+    if (params.reasoningEffort && params.reasoningEffort !== 'auto') {
+      body.reasoning_effort = params.reasoningEffort;
+    }
+
+    const res = await fetchJsonWithTimeout(
+      endpoint,
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      DEFAULT_CALL_TIMEOUT_MS,
+      apiKey,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+
+    const parsed = res.data as {
+      choices?: Array<{
+        finish_reason?: string;
+        message?: { content?: unknown; reasoning_content?: string; reasoning?: string };
+      }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    };
+
+    const choice = parsed?.choices?.[0];
+    const text = extractOpenAITextContent(choice?.message?.content);
+    const reasoning = choice?.message?.reasoning_content ?? choice?.message?.reasoning;
+    return {
+      text,
+      reasoning: typeof reasoning === 'string' && reasoning.trim() ? reasoning : undefined,
+      finishReason: choice?.finish_reason,
+      usage: parsed?.usage
+        ? {
+            promptTokens: parsed.usage.prompt_tokens,
+            completionTokens: parsed.usage.completion_tokens,
+            totalTokens: parsed.usage.total_tokens,
+          }
+        : undefined,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  if (provider.protocol === 'anthropic') {
+    const endpoint = buildEndpointUrl(provider.baseUrl, 'anthropic', '/messages');
+    const systemParts: string[] = [];
+    if (params.systemPrompt?.trim()) systemParts.push(params.systemPrompt.trim());
+
+    const nonSystem = messages.filter((m) => {
+      if (m.role === 'system') {
+        systemParts.push(m.content);
+        return false;
+      }
+      return true;
+    });
+
+    const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
+    const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
+
+    const anthropicMessages = nonSystem.map((msg, idx) => {
+      if (idx === attachIdx && images.length > 0) {
+        const blocks: Array<Record<string, unknown>> = images.map((img) => ({
+          type: 'image',
+          source: { type: 'base64', media_type: img.mimeType, data: img.base64 },
+        }));
+        blocks.push({ type: 'text', text: msg.content });
+        return { role: msg.role, content: blocks };
+      }
+      return { role: msg.role, content: msg.content };
+    });
+
+    const body: Record<string, unknown> = {
+      model: modelId,
+      max_tokens: params.maxTokens ?? 4096,
+      messages: anthropicMessages,
+    };
+    if (systemParts.length > 0) body.system = systemParts.join('\n\n');
+
+    const effort = params.reasoningEffort;
+    if (effort && effort !== 'auto' && effort !== 'none') {
+      const budget = REASONING_BUDGET_TOKENS[effort];
+      body.thinking = { type: 'enabled', budget_tokens: budget };
+      if ((body.max_tokens as number) <= budget) {
+        body.max_tokens = budget + 2048;
+      }
+      // Anthropic extended thinking requires temperature to be omitted or 1.
+    } else if (typeof params.temperature === 'number') {
+      body.temperature = params.temperature;
+    }
+
+    const res = await fetchJsonWithTimeout(
+      endpoint,
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      DEFAULT_CALL_TIMEOUT_MS,
+      apiKey,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+
+    const parsed = res.data as {
+      content?: Array<{ type?: string; text?: string; thinking?: string }>;
+      stop_reason?: string;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+
+    const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
+    const text = blocks
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n');
+    const thinking = blocks
+      .filter((b) => b.type === 'thinking' && typeof b.thinking === 'string')
+      .map((b) => b.thinking)
+      .join('\n');
+
+    return {
+      text,
+      reasoning: thinking.trim() ? thinking : undefined,
+      finishReason: parsed?.stop_reason,
+      usage: parsed?.usage
+        ? {
+            promptTokens: parsed.usage.input_tokens,
+            completionTokens: parsed.usage.output_tokens,
+            totalTokens:
+              (parsed.usage.input_tokens ?? 0) + (parsed.usage.output_tokens ?? 0),
+          }
+        : undefined,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  // Gemini native protocol
+  const cleanModel = encodeURIComponent(modelId.replace(/^models\//, ''));
+  const endpoint = buildEndpointUrl(provider.baseUrl, 'gemini', `/models/${cleanModel}:generateContent`);
+  const systemParts: string[] = [];
+  if (params.systemPrompt?.trim()) systemParts.push(params.systemPrompt.trim());
+
+  const nonSystem = messages.filter((m) => {
+    if (m.role === 'system') {
+      systemParts.push(m.content);
+      return false;
+    }
+    return true;
+  });
+
+  const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
+  const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
+
+  const contents = nonSystem.map((msg, idx) => {
+    const parts: Array<Record<string, unknown>> = [{ text: msg.content }];
+    if (idx === attachIdx && images.length > 0) {
+      for (const img of images) {
+        parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+      }
+    }
+    return {
+      role: msg.role === 'assistant' ? 'model' : 'user',
+      parts,
+    };
+  });
+
+  const body: Record<string, unknown> = { contents };
+  if (systemParts.length > 0) {
+    body.systemInstruction = { parts: [{ text: systemParts.join('\n\n') }] };
+  }
+  const generationConfig: Record<string, unknown> = {};
+  if (typeof params.temperature === 'number') generationConfig.temperature = params.temperature;
+  if (typeof params.maxTokens === 'number') generationConfig.maxOutputTokens = params.maxTokens;
+  if (params.reasoningEffort && params.reasoningEffort !== 'auto') {
+    if (params.reasoningEffort === 'none') {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    } else {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: REASONING_BUDGET_TOKENS[params.reasoningEffort],
+      };
+    }
+  }
+  if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
+
+  const res = await fetchJsonWithTimeout(
+    endpoint,
+    { method: 'POST', headers, body: JSON.stringify(body) },
+    DEFAULT_CALL_TIMEOUT_MS,
+    apiKey,
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+
+  const parsed = res.data as {
+    candidates?: Array<{
+      finishReason?: string;
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+    }>;
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+  };
+
+  const parts = parsed?.candidates?.[0]?.content?.parts ?? [];
+  const text = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('');
+  const thoughts = parts
+    .filter((p) => p.thought && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('\n');
+
+  return {
+    text,
+    reasoning: thoughts.trim() ? thoughts : undefined,
+    finishReason: parsed?.candidates?.[0]?.finishReason,
+    usage: parsed?.usageMetadata
+      ? {
+          promptTokens: parsed.usageMetadata.promptTokenCount,
+          completionTokens: parsed.usageMetadata.candidatesTokenCount,
+          totalTokens: parsed.usageMetadata.totalTokenCount,
+        }
+      : undefined,
+    latencyMs: Date.now() - startedAt,
+  };
+}

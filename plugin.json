@@ -1,0 +1,18 @@
+{
+  "name": "extra-model",
+  "displayName": "Extra Model / 额外模型",
+  "version": "0.3.0",
+  "description": "Configure custom third-party LLM URLs and API keys locally (OpenAI-compatible, Anthropic, Gemini) with local key isolation, auto model discovery, modality tags, reasoning tiers, and smart /swarm collaboration. 支持本地配置自定义第三方大模型 URL 与密钥、自动拉取模型列表、启停与模态/推理档位管理及智能协同调度。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "zhengbi333",
+    "url": "https://github.com/zhengbi333"
+  },
+  "homepage": "https://github.com/zhengbi333/antigravity-extra-model",
+  "repository": "https://github.com/zhengbi333/antigravity-extra-model",
+  "suggestedPrompts": [
+    "Open the Extra Model manager / 打开额外模型配置面板",
+    "List enabled extra models and their capabilities / 查看已启用的额外模型和能力",
+    "Use an enabled extra model to review this architecture / 用已启用的第三方模型审查当前方案"
+  ]
+}

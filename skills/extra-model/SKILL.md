@@ -1,0 +1,37 @@
+---
+name: extra-model
+description: >-
+  Discover and invoke user-configured third-party LLM endpoints (OpenAI-compatible,
+  Anthropic, Gemini) via the Extra Model MCP server, manage adaptive reasoning
+  tiers and dispatch policy (auto vs manual), integrate extra models into /swarm
+  or subagent workflows, and open the Extra Model management UI.
+---
+
+# 额外模型 (Extra Model)
+
+This plugin lets the user configure custom third-party model providers (Base URL, API Key, auto-fetched model lists, enable/disable switches, modality tags, per-model reasoning tiers, and global dispatch policy) in a local MCP App UI, and lets agents invoke **enabled** external models cleanly without ever exposing API keys into the conversation context.
+
+## When to open the configuration UI
+
+Call `open_extra_model_manager` whenever the user asks to:
+- Open the Extra Model / 额外模型 panel or settings UI
+- Add, edit, test, or delete a custom URL or API key
+- Fetch/refresh remote `/models` lists
+- Enable/disable extra models, configure modalities/reasoning tiers, or toggle dispatch policy (`auto` vs `manual`)
+
+Never ask the user to paste raw API keys into the chat. Direct them to enter keys in the **额外模型** panel (`open_extra_model_manager`), which saves keys locally via app-only tools invisible to the model.
+
+## Calling & Delegating to Extra Models
+
+1. **Inspect availability & policy first**: Call `list_extra_models` to read the current `Dispatch policy` (`auto` or `manual`), exact `provider` ID, `model` ID, `modalities`, and reasoning tier status (`auto (adaptive)` vs `(user-locked)`).
+2. **Respect policy, enablement & modalities**:
+   - Only call models returned as enabled by `list_extra_models`.
+   - Do not pass `imagePaths` unless `vision` is enabled in the model's `modalities`.
+   - If `Dispatch policy` is `manual`, only call extra models on explicit user request.
+   - If `Dispatch policy` is `auto`, delegate large/complex design, review, or debugging tasks via `extra-model-worker` (or heterogeneous `/swarm` workers during `/swarm` sessions).
+3. **Reasoning tier selection**:
+   - If a model is marked `(user-locked)`, omit `reasoningEffort` unless the user explicitly asks to override it.
+   - If a model is `reasoning=auto (adaptive)`, pass `reasoningEffort` according to task difficulty (`low` / `medium` / `high` / `xhigh`).
+4. **Invoke via `call_extra_model`**:
+   - Pass exact `provider`, `model`, clear `prompt` (or `messages`), optional `systemPrompt`, and `reasoningEffort` when applicable.
+   - Synthesize or apply the external model's response clearly, noting which provider and model produced it.

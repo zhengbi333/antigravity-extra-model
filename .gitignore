@@ -1,0 +1,11 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+release/
+*.log
+
+# Local user data & secrets (never commit API keys)
+data/
+providers.json
+.env
+.env.*
