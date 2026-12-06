@@ -13,6 +13,7 @@ import {
 } from './store.js';
 import {
   fetchProviderModels,
+  formatAttachedFilesContext,
   invokeExtraModel,
   normalizeBaseUrl,
   testProviderConnection,
@@ -157,7 +158,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: 'extra-model',
-      version: '0.4.0',
+      version: '0.4.1',
     },
     {
       capabilities: {
@@ -318,11 +319,17 @@ async function main(): Promise<void> {
     {
       title: 'Call Extra Model',
       description:
-        'Invoke an enabled third-party model configured in Extra Model. Call list_extra_models first to verify exact provider, model ID, and enabled modalities. Pass a stable sessionId across follow-up turns on the same task to keep multi-turn memory and maximize upstream prompt cache hit rates.',
+        'Invoke an enabled third-party model configured in Extra Model. Call list_extra_models first to verify exact provider, model ID, and enabled modalities. Prefer passing local code/doc paths via filePaths (zero-copy direct read by the local MCP server—avoids spending Antigravity tokens reading & copying files!) and pass a stable sessionId across follow-up turns for multi-turn memory and upstream prompt cache hits.',
       inputSchema: {
         provider: z.string().min(1).describe('Provider ID or exact provider name from list_extra_models'),
         model: z.string().min(1).describe('Enabled model ID under that provider'),
-        prompt: z.string().optional().describe('Single-turn user prompt (can be combined with messages or sessionId)'),
+        prompt: z.string().optional().describe('Single-turn user prompt (can be combined with filePaths, messages, or sessionId)'),
+        filePaths: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Optional local UTF-8 text/code file paths (optionally with #Lstart-Lend) read directly by the local MCP server and attached to this turn without consuming Antigravity tokens. Secret/credential files and plugin data directory are blocked.',
+          ),
         messages: z
           .array(
             z.object({
@@ -396,6 +403,15 @@ async function main(): Promise<void> {
         );
       }
 
+      let attachedFiles = { contextBlock: '', fileCount: 0, totalBytes: 0 };
+      if (args.filePaths && args.filePaths.length > 0) {
+        try {
+          attachedFiles = await formatAttachedFilesContext(args.filePaths, dataDir);
+        } catch (err) {
+          return errorResult(`Failed attaching filePaths: ${(err as Error).message}`);
+        }
+      }
+
       const effectiveReasoning: ReasoningEffort | undefined =
         args.reasoningEffort ??
         (modelCfg.modalities.includes('reasoning') ? modelCfg.reasoningEffort : undefined);
@@ -411,17 +427,40 @@ async function main(): Promise<void> {
       }
       const existingSession = sessionKey ? sessions.get(sessionKey) : undefined;
 
+      const composePromptWithFiles = (rawPrompt?: string): string | undefined => {
+        const trimmed = rawPrompt?.trim() || '';
+        if (attachedFiles.contextBlock && trimmed) {
+          return `${attachedFiles.contextBlock}\n\n${trimmed}`;
+        }
+        if (attachedFiles.contextBlock) {
+          return attachedFiles.contextBlock;
+        }
+        return rawPrompt;
+      };
+
       // Build current turn input & combine with prior session history when sessionId is used.
       let callSystemPrompt = args.systemPrompt?.trim() || undefined;
-      let callMessages = args.messages;
-      let callPrompt = args.prompt;
+      let callMessages = args.messages ? args.messages.map((m) => ({ ...m })) : undefined;
+      let callPrompt = composePromptWithFiles(args.prompt);
       let newNonSystemTurnMessages: ChatMessage[] = [];
+
+      if (attachedFiles.contextBlock && !args.prompt?.trim() && callMessages && callMessages.length > 0) {
+        const lastUserRevIdx = [...callMessages].reverse().findIndex((m) => m.role === 'user');
+        if (lastUserRevIdx >= 0) {
+          const targetIdx = callMessages.length - 1 - lastUserRevIdx;
+          callMessages[targetIdx] = {
+            ...callMessages[targetIdx],
+            content: `${attachedFiles.contextBlock}\n\n${callMessages[targetIdx].content}`,
+          };
+          callPrompt = undefined;
+        }
+      }
 
       if (sessionKey) {
         const inlineSystems: string[] = [];
         const incoming: ChatMessage[] = [];
-        if (Array.isArray(args.messages)) {
-          for (const msg of args.messages) {
+        if (Array.isArray(callMessages)) {
+          for (const msg of callMessages) {
             if (!msg.content.trim()) continue;
             if (msg.role === 'system') {
               inlineSystems.push(msg.content.trim());
@@ -430,11 +469,11 @@ async function main(): Promise<void> {
             }
           }
         }
-        if (args.prompt?.trim()) {
-          incoming.push({ role: 'user', content: args.prompt });
+        if (callPrompt?.trim()) {
+          incoming.push({ role: 'user', content: callPrompt });
         }
         if (incoming.length === 0) {
-          return errorResult('Provide a non-empty "prompt" or non-system "messages" for this session turn.');
+          return errorResult('Provide a non-empty "prompt", "filePaths", or non-system "messages" for this session turn.');
         }
 
         const mergedRequestedSystem = [callSystemPrompt, ...inlineSystems].filter(Boolean).join('\n\n') || undefined;
@@ -499,11 +538,15 @@ async function main(): Promise<void> {
           : cacheBits.length > 0
             ? ` · ${cacheBits.join(', ')}`
             : '';
+        const filesSegment =
+          attachedFiles.fileCount > 0
+            ? ` · files: ${attachedFiles.fileCount} (${(attachedFiles.totalBytes / 1024).toFixed(1)}KB)`
+            : '';
         const sessionSegment =
           cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
 
         const parts: string[] = [
-          `[${provider.name} / ${modelCfg.id} · ${result.latencyMs}ms${tokenSegment}${sessionSegment}]`,
+          `[${provider.name} / ${modelCfg.id} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${sessionSegment}]`,
         ];
         if (result.reasoning) {
           parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);

@@ -467,6 +467,62 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     assert.equal(gemSystemOnly.isError, true);
     assert.match(gemSystemOnly.content[0].text, /non-system/i);
     assert.equal(mock.counts.gemini, geminiCallsBefore, 'Gemini system-only call must not hit upstream');
+
+    // 9. Zero-copy filePaths attachment, line slicing, and secret-file / plugin-data guards
+    const sampleFile = path.join(tmpDir, 'workspace-sample.ts');
+    const envFile = path.join(tmpDir, '.env');
+    await fs.writeFile(sampleFile, 'line-one\nconst answer = 42;\nline-three\n', 'utf8');
+    await fs.writeFile(envFile, 'SECRET_KEY=do-not-attach\n', 'utf8');
+
+    // Because tmpDir IS the server's dataDir in this test, attaching a file inside tmpDir must be blocked!
+    const blockedDataDirRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-4o-mini',
+        filePaths: [path.join(tmpDir, 'providers.json')],
+        prompt: 'read secrets',
+      },
+    });
+    assert.equal(blockedDataDirRes.isError, true);
+    assert.match(blockedDataDirRes.content[0].text, /Access denied/i);
+
+    const externalWorkDir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-model-work-'));
+    try {
+      const workCode = path.join(externalWorkDir, 'demo.ts');
+      const workEnv = path.join(externalWorkDir, '.env');
+      await fs.writeFile(workCode, 'alpha\nbeta-secret-value\ngamma\n', 'utf8');
+      await fs.writeFile(workEnv, 'API_TOKEN=never\n', 'utf8');
+
+      const blockedEnvRes = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-4o-mini',
+          filePaths: [workEnv],
+          prompt: 'read env',
+        },
+      });
+      assert.equal(blockedEnvRes.isError, true);
+      assert.match(blockedEnvRes.content[0].text, /Access denied/i);
+
+      const attachedRes = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-4o-mini',
+          sessionId: 'filepaths-sess',
+          filePaths: [`${workCode}#L2-L2`],
+          prompt: 'check line 2',
+        },
+      });
+      assert.equal(attachedRes.isError, undefined, JSON.stringify(attachedRes));
+      assert.ok(attachedRes.content[0].text.includes('files: 1'));
+      assert.ok(attachedRes.content[0].text.includes('beta-secret-value'));
+      assert.ok(!attachedRes.content[0].text.includes('alpha'));
+    } finally {
+      await fs.rm(externalWorkDir, { recursive: true, force: true });
+    }
   } finally {
     await client.close();
     await mock.close();

@@ -26,7 +26,7 @@ Google Antigravity does not natively let you plug in your own third-party API UR
 - **Auto Model Discovery, Modalities & 6-Tier Reasoning Effort**  
   One-click `/models` discovery + manual model additions, per-model enable/disable switches, modality tags (`text`, `vision`, `reasoning`, `tools`, `long_context`, `image_gen`), and per-model reasoning effort tiers (`auto`, `none`, `low`, `medium`, `high`, `xhigh`) mapped across OpenAI, Anthropic (`thinking.budget_tokens`), and Gemini (`thinkingConfig.thinkingBudget`).
 - **Smart Collaboration, Light-Shell Subagent & `/swarm` Ready**  
-  Includes an always-on orchestration rule (`rules/AGENTS.md`), an ultra-lightweight worker subagent (`agents/extra-model-worker.md`, `flash_lite` shell delegating real reasoning to your third-party models), and a one-click topbar toggle between:
+  Includes an always-on orchestration rule (`rules/AGENTS.md`), a lightweight worker subagent (`agents/extra-model-worker.md`, `flash` shell using zero-copy `filePaths` to delegate real reasoning to your third-party models without burning Antigravity output tokens copy-pasting code), and a one-click topbar toggle between:
   - **Auto (`智能协同`)**: Proactively delegates large architecture reviews, hard debugging, and `/swarm` Coordinator-bridged cross-model reviews to enabled extra models, choosing `low`/`medium`/`high`/`xhigh` dynamically when a model's tier is set to `auto`.
   - **Manual (`仅手动`)**: Calls third-party APIs only when you explicitly ask.
 - **Multi-Turn Sessions & Full-Protocol Prompt Caching**  

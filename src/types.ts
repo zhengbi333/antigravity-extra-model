@@ -124,6 +124,8 @@ export interface CallExtraModelParams {
   prompt?: string;
   messages?: ChatMessage[];
   systemPrompt?: string;
+  filePaths?: string[];
+  blockedDataDir?: string;
   imagePaths?: string[];
   temperature?: number;
   maxTokens?: number;

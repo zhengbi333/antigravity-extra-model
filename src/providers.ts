@@ -18,10 +18,152 @@ const REASONING_BUDGET_TOKENS: Record<Exclude<ReasoningEffort, 'auto' | 'none'>,
 import { resolveProviderApiKey } from './store.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHED_FILES = 10;
+const MAX_ATTACHED_FILE_BYTES = 256 * 1024;
+const MAX_ATTACHED_TOTAL_BYTES = 512 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 const unsupportedCacheKeyTargets = new Set<string>();
 const unsupportedAnthropicCacheControlTargets = new Set<string>();
+
+const BLOCKED_SECRET_BASENAME_PATTERNS: readonly RegExp[] = [
+  /^\.env(\..+)?$/i,
+  /\.env$/i,
+  /\.(pem|key|p12|pfx)$/i,
+  /^id_(rsa|ed25519|ecdsa|dsa)$/i,
+  /^\.(npmrc|netrc|git-credentials|pypirc)$/i,
+  /^(credentials|secrets|auth)\.json$/i,
+  /^service[-_]?account.*\.json$/i,
+];
+
+function isPathInsideDir(targetPath: string, dirPath: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normDir = path.resolve(dirPath);
+  const rel =
+    process.platform === 'win32'
+      ? path.relative(normDir.toLowerCase(), normTarget.toLowerCase())
+      : path.relative(normDir, normTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function parseFilePathSpec(rawSpec: string): {
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+} {
+  const trimmed = rawSpec.trim();
+  const match = trimmed.match(/^(.*?)#L(\d+)(?:-L?(\d+))?$/i);
+  if (!match) {
+    return { filePath: trimmed };
+  }
+  const startLine = Number.parseInt(match[2], 10);
+  const endLine = match[3] ? Number.parseInt(match[3], 10) : startLine;
+  return {
+    filePath: match[1],
+    startLine: Number.isFinite(startLine) && startLine > 0 ? startLine : undefined,
+    endLine: Number.isFinite(endLine) && endLine > 0 ? endLine : undefined,
+  };
+}
+
+/**
+ * Reads local text files directly on the MCP server (zero-copy: file contents are sent
+ * straight to the configured external model without passing through Antigravity's LLM tokens).
+ * Enforces strict secret-file and size guardrails.
+ */
+export async function formatAttachedFilesContext(
+  filePaths?: string[],
+  blockedDataDir?: string,
+): Promise<{ contextBlock: string; fileCount: number; totalBytes: number }> {
+  if (!filePaths || filePaths.length === 0) {
+    return { contextBlock: '', fileCount: 0, totalBytes: 0 };
+  }
+  if (filePaths.length > MAX_ATTACHED_FILES) {
+    throw new Error(`At most ${MAX_ATTACHED_FILES} filePaths may be attached in a single call.`);
+  }
+
+  let resolvedBlockedDir: string | undefined;
+  if (blockedDataDir) {
+    try {
+      resolvedBlockedDir = await fs.realpath(blockedDataDir);
+    } catch {
+      resolvedBlockedDir = path.resolve(blockedDataDir);
+    }
+  }
+
+  const sections: string[] = [];
+  let totalBytes = 0;
+
+  for (const raw of filePaths) {
+    const { filePath, startLine, endLine } = parseFilePathSpec(raw);
+    if (!filePath) continue;
+
+    const resolvedPath = path.resolve(filePath);
+    let realFilePath = resolvedPath;
+    try {
+      realFilePath = await fs.realpath(resolvedPath);
+    } catch {
+      throw new Error(`Attached file not found: ${resolvedPath}`);
+    }
+
+    if (
+      resolvedBlockedDir &&
+      (isPathInsideDir(realFilePath, resolvedBlockedDir) ||
+        (blockedDataDir && isPathInsideDir(resolvedPath, blockedDataDir)))
+    ) {
+      throw new Error(`Access denied: cannot attach files from Extra Model plugin data directory.`);
+    }
+
+    const baseName = path.basename(realFilePath);
+    if (BLOCKED_SECRET_BASENAME_PATTERNS.some((re) => re.test(baseName))) {
+      throw new Error(`Access denied: "${baseName}" looks like a secret/credential file and cannot be attached.`);
+    }
+
+    const stat = await fs.stat(realFilePath);
+    if (!stat.isFile()) {
+      throw new Error(`Attached path is not a regular file: ${resolvedPath}`);
+    }
+    if (stat.size > MAX_ATTACHED_FILE_BYTES) {
+      throw new Error(
+        `Attached file "${baseName}" (${stat.size} bytes) exceeds ${MAX_ATTACHED_FILE_BYTES} byte limit. Use #L<start>-L<end> or split into smaller slices.`,
+      );
+    }
+
+    const buf = await fs.readFile(realFilePath);
+    const probeLen = Math.min(buf.length, 8192);
+    for (let i = 0; i < probeLen; i += 1) {
+      if (buf[i] === 0) {
+        throw new Error(`Attached file "${baseName}" appears to be binary and cannot be attached via filePaths.`);
+      }
+    }
+
+    let text = buf.toString('utf8');
+    let label = resolvedPath;
+    if (startLine !== undefined) {
+      const lines = text.split(/\r?\n/);
+      const from = Math.max(1, startLine);
+      const to = Math.min(lines.length, Math.max(from, endLine ?? from));
+      text = lines.slice(from - 1, to).join('\n');
+      label = `${resolvedPath}#L${from}-L${to}`;
+    }
+
+    const sliceBytes = Buffer.byteLength(text, 'utf8');
+    totalBytes += sliceBytes;
+    if (totalBytes > MAX_ATTACHED_TOTAL_BYTES) {
+      throw new Error(
+        `Total attached file content exceeds ${MAX_ATTACHED_TOTAL_BYTES} bytes limit.`,
+      );
+    }
+
+    sections.push(`<file path="${label}">\n${text}\n</file>`);
+  }
+
+  return {
+    contextBlock:
+      sections.length > 0 ? `<attached_files>\n${sections.join('\n\n')}\n</attached_files>` : '',
+    fileCount: sections.length,
+    totalBytes,
+  };
+}
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
