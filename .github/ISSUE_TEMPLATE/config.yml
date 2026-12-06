@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security & Privacy Policy / 安全与隐私说明
+    url: https://github.com/zhengbi333/antigravity-extra-model/blob/main/SECURITY.md
+    about: Read how API keys stay local and never paste real keys in Issues. / 查看本地密钥隔离机制，反馈时切勿贴入真实 Key。

@@ -1,5 +1,9 @@
 # 额外模型 (`Extra Model`) — Antigravity 插件
 
+[![CI](https://github.com/zhengbi333/antigravity-extra-model/actions/workflows/ci.yml/badge.svg)](https://github.com/zhengbi333/antigravity-extra-model/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/zhengbi333/antigravity-extra-model)](https://github.com/zhengbi333/antigravity-extra-model/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 [English](./README.md) | 简体中文
 
 一个干净、纯本地运行的 **Google Antigravity** 官方规范插件（MCP App）：让你在不修改客户端本体、不触碰谷歌账号凭证的前提下，直接在 Antigravity 内置界面中配置自定义第三方模型 **URL 与 API Key**（支持 **OpenAI 兼容 / Anthropic 原生 / Gemini 原生**），自动拉取模型列表、逐个启停模型并设置 **模态能力** 与 **6 档推理强度**，并支持大型任务与 `/swarm` 智能协同调度。
@@ -12,8 +16,8 @@
   严格基于 Antigravity 官方插件与 **MCP Apps** 规范实现，直接在 **左侧边栏** 与 **右侧辅助面板 `+` 菜单** 中呈现 **Extra Model · 额外模型** 管理界面，自动适配明暗主题，支持 **简体中文 / English** 一键切换。
 - **零孤儿进程 & 极低占用**  
   纯 Stdio MCP 服务由 Antigravity Language Server 托管生命周期，监听 `stdin` 关闭与退出信号自动退出，无后台常驻 HTTP 守护进程。
-- **本地密钥严格隔离**  
-  API Key 仅保存在 Antigravity 的本地数据目录 `${PLUGIN_DATA}/providers.json`（或通过环境变量名读取）。增删改配置、测试连通性与拉取远端模型列表全部走 `visibility: ["app"]` 专用通道，**真实 Key 永远不会进入大模型对话上下文**。
+- **本地密钥严格隔离 & 绝不上传任何信息**  
+  插件**没有任何遥测、统计埋点或第三方上传代码**。API Key 仅保存在本机 `${PLUGIN_DATA}/providers.json`（或环境变量），增删改、测试连通性与拉取远端模型列表全部走 `visibility: ["app"]` 专用通道，**真实 Key 永远不会进入大模型对话上下文**。
 - **自动拉取模型、多模态管控与 6 档推理强度**  
   支持一键拉取远端 `/models` 与手动添加模型、逐个开关启停、标注模态能力（`文本`、`视觉`、`推理`、`工具`、`长文本`、`生图`），并为推理模型提供 6 档思考强度（`智能/默认`、`关`、`低`、`中`、`高`、`超高`），自动透传 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens` 与 Gemini `thinkingConfig.thinkingBudget`。
 - **智能协同与 `/swarm` 原生集成**  
@@ -74,6 +78,26 @@ npm run install-plugin
 
 ---
 
+## 快速上手示例
+
+1. **打开配置面板**：在 Antigravity 左侧边栏或右侧辅助面板 `+` 菜单点击 **Extra Model · 额外模型**，或在对话中说 `“打开额外模型配置面板”`。
+2. **添加渠道与拉取模型**：点击预设（OpenAI 中转站 / DeepSeek / OpenRouter / Anthropic / Gemini / Ollama），填入你的 `Base URL` 与 `API Key`，点击 **保存并拉取模型**。
+3. **启用模型与设定能力**：开启需要给 Gemini 调用的模型开关，按需点亮模态标签（`文本`、`视觉`、`推理`、`工具` 等），点亮 `推理` 后可直接设置 6 档默认思考强度。
+4. **日常对话与 `/swarm` 使用**：
+   - `“查看当前已启用的额外模型和能力”`
+   - `“用我配置的 GPT 模型以高推理强度审一下这个模块的架构”`
+   - 在 **智能协同** 模式下开启 `/swarm`，Coordinator 会自动把已启用的第三方模型编排为异构协同角色；随时可在界面顶栏切换为 **仅手动** 来严格控费。
+
+---
+
+## 隐私与“绝不上传信息”承诺
+
+- **零遥测、零统计、零后台上传**：整个仓库源码（`src/` 与 `ui/`）没有任何统计埋点、错误上报、自动联网检查或向开发者服务器发包的逻辑。
+- **仅请求你配置的地址**：所有对外 HTTP 请求只发往你自己显式填写的 `Base URL`（详见 [src/providers.ts](./src/providers.ts)）。
+- **前端沙箱 + 密钥隔离**：界面运行在 `default-src 'none'` 最严 CSP 沙箱内；增删改密钥的 `app_*` 工具对大模型完全不可见。完整说明见 [SECURITY.md](./SECURITY.md)。
+
+---
+
 ## 打包 GitHub Release（给仓库维护者）
 
 ```bash
@@ -82,7 +106,7 @@ npm test
 npm run package-release
 ```
 
-执行后会在 `release/` 目录生成可直接解压即用的 `extra-model-v<版本号>.zip`（不含 `node_modules` 和本地密钥），直接上传到 GitHub Releases 即可大幅降低用户手动安装门槛。
+也可以直接推送版本 Tag（如 `git tag v0.4.0 && git push origin v0.4.0`），`.github/workflows/release.yml` 会自动构建、测试并打包发布 Release zip。
 
 ---
 
@@ -100,13 +124,14 @@ extra_model/
 ├── ui/                            # 单文件打包的双语 MCP App 前端界面（中/英）
 ├── scripts/                       # build.mjs / install-plugin.mjs / package-release.mjs
 ├── install.ps1 / install.sh       # 跨平台一键安装脚本
-└── tests/                         # 端到端协议、密钥隔离与退出防孤儿测试
+├── tests/                         # 端到端协议、密钥隔离与退出防孤儿测试
+├── SECURITY.md                    # 隐私与安全隔离说明
+└── CONTRIBUTING.md                # 开源贡献指南
 ```
 
-## 合规与安全说明
+## Google Antigravity 服务条款合规说明
 
-- **符合 Google Antigravity 服务条款**：本插件仅使用 Antigravity 官方开放的 **Plugins、MCP Apps、Skills、Rules 与 Custom Agents** 扩展机制，**不修改宿主客户端程序、不提取谷歌 OAuth 令牌、不将 Antigravity 反代给外部循环**。你在插件中接入第三方模型服务商时，请自行遵守对应第三方服务商的使用条款。
-- **源码与密钥物理隔离**：个人配置保存在 Antigravity 的 `${PLUGIN_DATA}` 目录，且 `.gitignore` 已排除 `providers.json`、`data/` 与 `.env*`，可放心开源推送至 GitHub。
+本插件仅使用 Antigravity 官方开放的 **Plugins、MCP Apps、Skills、Rules 与 Custom Agents** 扩展机制，**不修改宿主客户端程序、不提取谷歌 OAuth 令牌、不将 Antigravity 反代给外部循环**。你在插件中接入第三方模型服务商时，请自行遵守对应第三方服务商的使用条款。
 
 ## 开源协议
 

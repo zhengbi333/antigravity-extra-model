@@ -1,0 +1,17 @@
+name: Feature Request / 功能建议
+description: Suggest a new feature or provider improvement / 提出新功能或体验改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary / 需求概述
+      placeholder: What would you like Extra Model to support? / 希望增加什么能力或优化什么体验？
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Use Case / 使用场景
+      placeholder: How would this help your workflow in Antigravity or /swarm?

@@ -1,0 +1,39 @@
+name: Bug Report / 问题反馈
+description: Report a bug or compatibility issue / 反馈插件异常或协议兼容问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ⚠️ **Security reminder / 安全提醒**：请**务必删除**任何真实 API Key、Token 或私人中转站域名，只保留脱敏后的协议与报错信息！
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      placeholder: Describe the issue and steps to reproduce / 描述复现步骤与异常现象
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: Provider Protocol / 接口协议
+      options:
+        - OpenAI-compatible
+        - Anthropic Native
+        - Gemini Native
+        - UI / Installation
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment / 运行环境
+      placeholder: "e.g. Windows 11, Node v24.19.0, Antigravity 2.0, extra-model v0.3.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Error Message / 脱敏后的报错信息
+      render: text

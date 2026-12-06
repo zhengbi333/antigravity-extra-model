@@ -1,5 +1,9 @@
 # Extra Model (`额外模型`) — Antigravity Plugin
 
+[![CI](https://github.com/zhengbi333/antigravity-extra-model/actions/workflows/ci.yml/badge.svg)](https://github.com/zhengbi333/antigravity-extra-model/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/zhengbi333/antigravity-extra-model)](https://github.com/zhengbi333/antigravity-extra-model/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 English | [简体中文](./README.zh-CN.md)
 
 A clean, local-first **Google Antigravity** MCP App plugin that lets you connect your own third-party LLM endpoints (**OpenAI-compatible**, **Anthropic Native**, and **Gemini Native**), manage models & modalities in an in-app UI, control reasoning effort tiers, and collaborate seamlessly in large tasks and `/swarm` sessions—without patching Antigravity or touching Google credentials.
@@ -12,8 +16,8 @@ A clean, local-first **Google Antigravity** MCP App plugin that lets you connect
   Ships as a standard Antigravity plugin (`plugin.json` + Stdio MCP + `ui://` MCP App). Opens directly from the Antigravity **left sidebar** or **side-pane `+` menu** as **Extra Model · 额外模型**, automatically following light/dark themes and supporting **English / 简体中文** switching.
 - **Clean Lifecycle (Zero Orphan Processes)**  
   Runs purely over Stdio managed by the Antigravity Language Server—exits automatically on `stdin` EOF/close or termination signals, with no background HTTP daemon.
-- **Strict Local API Key Isolation**  
-  API keys are saved locally inside `${PLUGIN_DATA}/providers.json` (or read from environment variables). All provider CRUD, connectivity checks, and `/models` fetches use `visibility: ["app"]` tools invisible to the LLM—**your raw API keys never enter the conversation context**.
+- **Strict Local API Key Isolation & Zero Telemetry**  
+  Contains **zero** telemetry, analytics, or external upload code. API keys stay locally inside `${PLUGIN_DATA}/providers.json` (or env vars). All provider CRUD, connectivity checks, and `/models` fetches use `visibility: ["app"]` tools invisible to the LLM—**your raw API keys never enter the conversation context**.
 - **Auto Model Discovery, Modalities & 6-Tier Reasoning Effort**  
   One-click `/models` discovery + manual model additions, per-model enable/disable switches, modality tags (`text`, `vision`, `reasoning`, `tools`, `long_context`, `image_gen`), and per-model reasoning effort tiers (`auto`, `none`, `low`, `medium`, `high`, `xhigh`) mapped across OpenAI, Anthropic (`thinking.budget_tokens`), and Gemini (`thinkingConfig.thinkingBudget`).
 - **Smart Collaboration & `/swarm` Ready**  
@@ -73,6 +77,27 @@ npm run install-plugin
 
 ---
 
+## Quick Start
+
+1. **Open the panel**: Click **Extra Model · 额外模型** in Antigravity's left sidebar (or side-pane `+` menu), or say `"Open Extra Model manager"` in chat.
+2. **Add a provider**: Pick a preset (OpenAI Relay, DeepSeek, OpenRouter, Anthropic, Gemini, Ollama), paste your `Base URL` and `API Key`, and click **Save & Fetch Models**.
+3. **Enable models & capabilities**: Toggle on only the models you want Gemini to access, adjust modality chips (`Text`, `Vision`, `Reasoning`, `Tools`, etc.), and pick a reasoning effort tier (`Auto`, `Off`, `Low`, `Med`, `High`, `Max`).
+4. **Use in chat or `/swarm`**:
+   - `"List my enabled extra models and their capabilities"`
+   - `"Have my configured GPT model review this architecture at high reasoning"`
+   - In `/swarm` with **Auto** dispatch enabled, the coordinator automatically assigns enabled external models to heterogeneous worker roles.
+   - Switch the topbar toggle to **Manual** anytime to prevent automatic background API calls.
+
+---
+
+## Privacy & Zero-Telemetry Guarantee
+
+- **No data collection or phone-home**: There is zero telemetry, analytics, crash reporting, or remote update checking in either the MCP server or UI.
+- **Only contacts your configured URLs**: Outbound HTTP requests are sent exclusively to the `Base URL` endpoints you explicitly configure (`src/providers.ts`).
+- **Strict sandbox & key isolation**: The UI runs under `default-src 'none'` CSP, and key management tools use `visibility: ["app"]` so raw API keys never appear in LLM context. See [SECURITY.md](./SECURITY.md) for full details.
+
+---
+
 ## Building a GitHub Release Zip (For Maintainers)
 
 ```bash
@@ -81,7 +106,7 @@ npm test
 npm run package-release
 ```
 
-This generates `release/extra-model-v<version>.zip` containing only the clean runtime bundle (`plugin.json`, `mcp_config.json`, `dist/`, `assets/`, `skills/`, `rules/`, `agents/`, `README*.md`, `LICENSE`, and installer scripts). Upload that zip to your GitHub Release.
+Or simply push a semver tag (e.g. `git tag v0.4.0 && git push origin v0.4.0`) and `.github/workflows/release.yml` will build, test, and publish the release zip automatically.
 
 ---
 
@@ -99,13 +124,14 @@ extra_model/
 ├── ui/                            # Self-contained bilingual MCP App UI (ZH / EN)
 ├── scripts/                       # build.mjs, install-plugin.mjs, package-release.mjs
 ├── install.ps1 / install.sh       # One-step manual installers
-└── tests/                         # End-to-end MCP, protocol, key-isolation & EOF exit tests
+├── tests/                         # End-to-end MCP, protocol, key-isolation & EOF exit tests
+├── SECURITY.md                    # Local-first privacy & security guarantees
+└── CONTRIBUTING.md                # Developer & PR checklist
 ```
 
-## Policy & Security Notes
+## Google Antigravity Compliance
 
-- **Google Antigravity Compliance**: This plugin runs strictly through Antigravity's official **Plugins, MCP Apps, Skills, Rules, and Custom Agents** interfaces. It does **not** patch Antigravity binaries, extract Google OAuth tokens, or expose Antigravity as an external API proxy. Users remain responsible for complying with the terms of any third-party API providers they configure.
-- **Keep Secrets Out of Git**: User keys are stored in Antigravity's `${PLUGIN_DATA}` directory outside the source repository, and `.gitignore` excludes `providers.json`, `data/`, and `.env*`.
+This plugin runs strictly through Antigravity's official **Plugins, MCP Apps, Skills, Rules, and Custom Agents** interfaces. It does **not** patch Antigravity binaries, extract Google OAuth tokens, or expose Antigravity as an external API proxy. Users remain responsible for complying with the terms of any third-party API providers they configure.
 
 ## License
 
