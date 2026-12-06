@@ -43,18 +43,29 @@ async function startMockUpstream() {
         res.end(`${'x'.repeat(590)}test-openai-secret${'y'.repeat(80)}`);
         return;
       }
+      if (lastMsg === 'reject-cache-key' && payload.prompt_cache_key) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key' } }));
+        return;
+      }
+      const isMultiTurn = payload.messages.filter((m) => m.role !== 'system').length >= 3;
       res.end(
         JSON.stringify({
           choices: [
             {
               finish_reason: 'stop',
               message: {
-                content: `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:${lastMsg}`,
+                content: `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:${lastMsg}`,
                 reasoning_content: 'mock-thought',
               },
             },
           ],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          usage: {
+            prompt_tokens: isMultiTurn ? 1500 : 10,
+            completion_tokens: 5,
+            total_tokens: isMultiTurn ? 1505 : 15,
+            prompt_tokens_details: { cached_tokens: isMultiTurn ? 1280 : 0 },
+          },
         }),
       );
       return;
@@ -65,16 +76,27 @@ async function startMockUpstream() {
       assert.equal(req.headers['x-api-key'], 'test-anthropic-secret');
       const payload = JSON.parse(bodyText);
       assert.ok(Array.isArray(payload.messages) && payload.messages.length > 0, 'Anthropic messages must not be empty');
+      const sysCached =
+        Array.isArray(payload.system) && payload.system[0]?.cache_control?.type === 'ephemeral';
+      const lastContent = payload.messages.at(-1)?.content;
+      const msgCached =
+        Array.isArray(lastContent) && lastContent.at(-1)?.cache_control?.type === 'ephemeral';
+      const isMultiTurn = payload.messages.length >= 3;
       res.end(
         JSON.stringify({
           stop_reason: 'end_turn',
           content: [
             {
               type: 'text',
-              text: `anthropic-ok:${payload.model}:budget=${payload.thinking?.budget_tokens ?? 'none'}:max=${payload.max_tokens}`,
+              text: `anthropic-ok:${payload.model}:budget=${payload.thinking?.budget_tokens ?? 'none'}:max=${payload.max_tokens}:sysCache=${sysCached}:msgCache=${msgCached}:turns=${payload.messages.length}`,
             },
           ],
-          usage: { input_tokens: 8, output_tokens: 4 },
+          usage: {
+            input_tokens: 8,
+            output_tokens: 4,
+            cache_read_input_tokens: isMultiTurn ? 1024 : 0,
+            cache_creation_input_tokens: isMultiTurn ? 128 : 1024,
+          },
         }),
       );
       return;
@@ -99,7 +121,12 @@ async function startMockUpstream() {
               },
             },
           ],
-          usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
+          usageMetadata: {
+            promptTokenCount: 3,
+            candidatesTokenCount: 2,
+            totalTokenCount: 5,
+            cachedContentTokenCount: 2,
+          },
         }),
       );
       return;
@@ -256,8 +283,63 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       arguments: { provider: 'Mock OpenAI', model: 'gpt-4o-mini', prompt: 'hello' },
     });
     assert.equal(openaiRes.isError, undefined);
-    assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:hello'));
+    assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:hello'));
     assert.ok(openaiRes.content[0].text.includes('mock-thought'));
+
+    // Multi-turn sessionId preserves prefix, reports cached tokens, and supports resetSession
+    const sessTurn1 = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: 'Mock OpenAI',
+        model: 'gpt-4o-mini',
+        sessionId: 'review-alpha',
+        systemPrompt: 'Stable reviewer prompt',
+        prompt: 'turn-1-context',
+      },
+    });
+    assert.equal(sessTurn1.isError, undefined);
+    assert.ok(sessTurn1.content[0].text.includes('msgs=2:cacheKey=yes:turn-1-context'));
+    assert.ok(sessTurn1.content[0].text.includes('session: review-alpha (turn 1)'));
+
+    const sessTurn2 = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: 'Mock OpenAI',
+        model: 'gpt-4o-mini',
+        sessionId: 'review-alpha',
+        prompt: 'turn-2-followup',
+      },
+    });
+    assert.equal(sessTurn2.isError, undefined);
+    assert.ok(sessTurn2.content[0].text.includes('msgs=4:cacheKey=yes:turn-2-followup'));
+    assert.ok(sessTurn2.content[0].text.includes('cached: 1280'));
+    assert.ok(sessTurn2.content[0].text.includes('session: review-alpha (turn 2)'));
+
+    const sessReset = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: 'Mock OpenAI',
+        model: 'gpt-4o-mini',
+        sessionId: 'review-alpha',
+        resetSession: true,
+        prompt: 'fresh-turn',
+      },
+    });
+    assert.equal(sessReset.isError, undefined);
+    assert.ok(sessReset.content[0].text.includes('msgs=1:cacheKey=yes:fresh-turn'));
+    assert.ok(sessReset.content[0].text.includes('session: review-alpha (turn 1)'));
+
+    // Fallback: if upstream rejects prompt_cache_key with HTTP 400, retry cleanly without it
+    const fallbackRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: 'Mock OpenAI',
+        model: 'gpt-4o-mini',
+        prompt: 'reject-cache-key',
+      },
+    });
+    assert.equal(fallbackRes.isError, undefined);
+    assert.ok(fallbackRes.content[0].text.includes('cacheKey=no:reject-cache-key'));
 
     // 6. Test Anthropic & Gemini protocols with configured default reasoningEffort
     const saveAnthropic = await client.callTool({
@@ -285,9 +367,33 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     });
     const antRes = await client.callTool({
       name: 'call_extra_model',
-      arguments: { provider: antId, model: 'claude-sonnet', prompt: 'hi' },
+      arguments: {
+        provider: antId,
+        model: 'claude-sonnet',
+        sessionId: 'ant-cache',
+        systemPrompt: 'Anthropic cached system instruction',
+        prompt: 'hi',
+      },
     });
-    assert.ok(antRes.content[0].text.includes('anthropic-ok:claude-sonnet:budget=8192:max=10240'));
+    assert.ok(
+      antRes.content[0].text.includes(
+        'anthropic-ok:claude-sonnet:budget=8192:max=10240:sysCache=true:msgCache=true:turns=1',
+      ),
+    );
+    assert.ok(antRes.content[0].text.includes('cache_write: 1024'));
+
+    const antRes2 = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: antId,
+        model: 'claude-sonnet',
+        sessionId: 'ant-cache',
+        prompt: 'follow-up',
+      },
+    });
+    assert.ok(antRes2.content[0].text.includes('sysCache=true:msgCache=true:turns=3'));
+    assert.ok(antRes2.content[0].text.includes('cached: 1024'));
+    assert.ok(antRes2.content[0].text.includes('session: ant-cache (turn 2)'));
 
     const saveGemini = await client.callTool({
       name: 'app_save_provider',
@@ -317,6 +423,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       arguments: { provider: gemId, model: 'gemini-custom', prompt: 'hi' },
     });
     assert.ok(gemRes.content[0].text.includes('gemini-ok:budget=2048'));
+    assert.ok(gemRes.content[0].text.includes('cached: 2'));
 
     // 7. Regression: upstream non-2xx error >600 chars with API key across byte 600 must redact before slicing
     const boundaryErr = await client.callTool({

@@ -25,10 +25,12 @@ Google Antigravity 默认不支持直接填入你自己的第三方大模型 URL
   插件**没有任何遥测、统计埋点或第三方上传代码**。API Key 仅保存在本机 `${PLUGIN_DATA}/providers.json`（或环境变量），增删改、测试连通性与拉取远端模型列表全部走 `visibility: ["app"]` 专用通道，**真实 Key 永远不会进入大模型对话上下文**。
 - **自动拉取模型、多模态管控与 6 档推理强度**  
   支持一键拉取远端 `/models` 与手动添加模型、逐个开关启停、标注模态能力（`文本`、`视觉`、`推理`、`工具`、`长文本`、`生图`），并为推理模型提供 6 档思考强度（`智能/默认`、`关`、`低`、`中`、`高`、`超高`），自动透传 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens` 与 Gemini `thinkingConfig.thinkingBudget`。
-- **智能协同与 `/swarm` 原生集成**  
-  内置常驻协同规则（`rules/AGENTS.md`）与专用子代理（`agents/extra-model-worker.md`），并在界面顶栏提供一键切换的 **调度策略**：
-  - **智能协同（Auto）**：遇到多文件架构设计、复杂重构、高风险审查、疑难排错及 `/swarm` 多智能体编排时，自动将已启用模型作为异构子代理/Swarm 角色协同调用；模型档位设为 `智能/默认` 时按难度自适应选择 `low`/`medium`/`high`/`xhigh`。
+- **轻外壳子代理协同与 `/swarm` 原生集成**  
+  内置常驻协同规则（`rules/AGENTS.md`）与极轻外壳专用子代理（`agents/extra-model-worker.md`，使用 `flash_lite` 壳本地读文件并把核心思考交给你的第三方模型），顶栏一键切换 **调度策略**：
+  - **智能协同（Auto）**：遇到多文件架构设计、复杂重构、高风险审查、疑难排错及 `/swarm` 协调者桥接交叉评审时，自动调度已启用的第三方模型；模型档位设为 `智能/默认` 时按难度自适应选择 `low`/`medium`/`high`/`xhigh`。
   - **仅手动（Manual）**：仅在你明确点名时才调用第三方 API，随时控费。
+- **多轮会话记忆与全协议 Prompt Caching 加速**  
+  `call_extra_model` 支持内存级 `sessionId` 多轮会话复用，多轮追问时自动保持前缀完全一致以命中上游提示词缓存；支持 OpenAI `prompt_cache_key`（不兼容老中转站时自动降级重试）、Anthropic 原生 `cache_control: { type: "ephemeral" }` 断点注入与 Gemini 隐式缓存统计，并在返回头直接回显 `cached` / `cache_write` Token 数。
 
 ---
 

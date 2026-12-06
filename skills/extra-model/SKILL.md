@@ -32,6 +32,8 @@ Never ask the user to paste raw API keys into the chat. Direct them to enter key
 3. **Reasoning tier selection**:
    - If a model is marked `(user-locked)`, omit `reasoningEffort` unless the user explicitly asks to override it.
    - If a model is `reasoning=auto (adaptive)`, pass `reasoningEffort` according to task difficulty (`low` / `medium` / `high` / `xhigh`).
-4. **Invoke via `call_extra_model`**:
+4. **Invoke via `call_extra_model` with session & prompt-cache reuse**:
    - Pass exact `provider`, `model`, clear `prompt` (or `messages`), optional `systemPrompt`, and `reasoningEffort` when applicable.
+   - For multi-turn exploration, iterative review, or repeated queries on the same codebase, pass a stable `sessionId` (and keep `systemPrompt` stable; pass `resetSession: true` only to start fresh). The server retains in-memory turn history and automatically applies protocol-specific prompt caching (`prompt_cache_key` with auto-fallback on OpenAI-compatible endpoints, `cache_control: ephemeral` breakpoints on native Anthropic, and stable prefix reuse on Gemini), reporting `cached` / `cache_write` token metrics in the response header.
+   - When delegating via `invoke_subagent` (`TypeName: "extra-model-worker"`), pass `Model: "flash_lite"` (or `"flash"`) so the local wrapper shell stays minimal while the configured third-party model performs the substantive reasoning.
    - Synthesize or apply the external model's response clearly, noting which provider and model produced it.

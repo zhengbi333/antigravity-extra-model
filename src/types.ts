@@ -128,6 +128,7 @@ export interface CallExtraModelParams {
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
+  cacheKey?: string;
 }
 
 export interface InvokeModelResult {
@@ -138,6 +139,8 @@ export interface InvokeModelResult {
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;
+    cachedTokens?: number;
+    cacheCreationTokens?: number;
   };
   latencyMs: number;
 }

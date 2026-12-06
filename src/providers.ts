@@ -20,6 +20,8 @@ import { resolveProviderApiKey } from './store.js';
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+const unsupportedCacheKeyTargets = new Set<string>();
+const unsupportedAnthropicCacheControlTargets = new Set<string>();
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -345,13 +347,33 @@ export async function invokeExtraModel(
     if (params.reasoningEffort && params.reasoningEffort !== 'auto') {
       body.reasoning_effort = params.reasoningEffort;
     }
+    const targetKey = `${provider.id}::${modelId}`;
+    const sentCacheKey = Boolean(params.cacheKey && !unsupportedCacheKeyTargets.has(targetKey));
+    if (sentCacheKey) {
+      body.prompt_cache_key = params.cacheKey;
+    }
 
-    const res = await fetchJsonWithTimeout(
+    let res = await fetchJsonWithTimeout(
       endpoint,
       { method: 'POST', headers, body: JSON.stringify(body) },
       DEFAULT_CALL_TIMEOUT_MS,
       apiKey,
     );
+    if (
+      !res.ok &&
+      sentCacheKey &&
+      (res.status === 400 || res.status === 422) &&
+      /prompt_cache_key|unknown|unrecognized|extra_forbidden|additional properties/i.test(res.rawText)
+    ) {
+      unsupportedCacheKeyTargets.add(targetKey);
+      delete body.prompt_cache_key;
+      res = await fetchJsonWithTimeout(
+        endpoint,
+        { method: 'POST', headers, body: JSON.stringify(body) },
+        DEFAULT_CALL_TIMEOUT_MS,
+        apiKey,
+      );
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
 
     const parsed = res.data as {
@@ -359,12 +381,30 @@ export async function invokeExtraModel(
         finish_reason?: string;
         message?: { content?: unknown; reasoning_content?: string; reasoning?: string };
       }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+        prompt_cache_hit_tokens?: number;
+        cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number;
+        prompt_tokens_details?: {
+          cached_tokens?: number;
+          cache_creation_tokens?: number;
+        };
+      };
     };
 
     const choice = parsed?.choices?.[0];
     const text = extractOpenAITextContent(choice?.message?.content);
     const reasoning = choice?.message?.reasoning_content ?? choice?.message?.reasoning;
+    const cachedTokens =
+      parsed?.usage?.prompt_tokens_details?.cached_tokens ??
+      parsed?.usage?.prompt_cache_hit_tokens ??
+      parsed?.usage?.cache_read_input_tokens;
+    const cacheCreationTokens =
+      parsed?.usage?.cache_creation_input_tokens ??
+      parsed?.usage?.prompt_tokens_details?.cache_creation_tokens;
     return {
       text,
       reasoning: typeof reasoning === 'string' && reasoning.trim() ? reasoning : undefined,
@@ -374,6 +414,9 @@ export async function invokeExtraModel(
             promptTokens: parsed.usage.prompt_tokens,
             completionTokens: parsed.usage.completion_tokens,
             totalTokens: parsed.usage.total_tokens,
+            cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
+            cacheCreationTokens:
+              typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
           }
         : undefined,
       latencyMs: Date.now() - startedAt,
@@ -400,50 +443,101 @@ export async function invokeExtraModel(
 
     const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
     const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
+    const targetKey = `${provider.id}::${modelId}`;
+    const useCacheControl = !unsupportedAnthropicCacheControlTargets.has(targetKey);
 
-    const anthropicMessages = nonSystem.map((msg, idx) => {
-      if (idx === attachIdx && images.length > 0) {
-        const blocks: Array<Record<string, unknown>> = images.map((img) => ({
-          type: 'image',
-          source: { type: 'base64', media_type: img.mimeType, data: img.base64 },
-        }));
-        blocks.push({ type: 'text', text: msg.content });
-        return { role: msg.role, content: blocks };
+    const buildAnthropicPayload = (withCacheControl: boolean): Record<string, unknown> => {
+      const anthropicMessages = nonSystem.map((msg, idx) => {
+        // Place ephemeral breakpoints on the latest message (to write cache for next turn)
+        // and on the previous user turn (idx === length - 3) for exact multi-turn cache reads.
+        const isCacheBreakpoint =
+          withCacheControl &&
+          (idx === nonSystem.length - 1 ||
+            (nonSystem.length >= 3 && idx === nonSystem.length - 3));
+        if (idx === attachIdx && images.length > 0) {
+          const blocks: Array<Record<string, unknown>> = images.map((img) => ({
+            type: 'image',
+            source: { type: 'base64', media_type: img.mimeType, data: img.base64 },
+          }));
+          const textBlock: Record<string, unknown> = { type: 'text', text: msg.content };
+          if (isCacheBreakpoint) textBlock.cache_control = { type: 'ephemeral' };
+          blocks.push(textBlock);
+          return { role: msg.role, content: blocks };
+        }
+        if (isCacheBreakpoint) {
+          return {
+            role: msg.role,
+            content: [
+              {
+                type: 'text',
+                text: msg.content,
+                cache_control: { type: 'ephemeral' },
+              },
+            ],
+          };
+        }
+        return { role: msg.role, content: msg.content };
+      });
+
+      const payload: Record<string, unknown> = {
+        model: modelId,
+        max_tokens: params.maxTokens ?? 4096,
+        messages: anthropicMessages,
+      };
+      if (systemParts.length > 0) {
+        const joinedSystem = systemParts.join('\n\n');
+        payload.system = withCacheControl
+          ? [{ type: 'text', text: joinedSystem, cache_control: { type: 'ephemeral' } }]
+          : joinedSystem;
       }
-      return { role: msg.role, content: msg.content };
-    });
 
-    const body: Record<string, unknown> = {
-      model: modelId,
-      max_tokens: params.maxTokens ?? 4096,
-      messages: anthropicMessages,
+      const effort = params.reasoningEffort;
+      if (effort && effort !== 'auto' && effort !== 'none') {
+        const budget = REASONING_BUDGET_TOKENS[effort];
+        payload.thinking = { type: 'enabled', budget_tokens: budget };
+        if ((payload.max_tokens as number) <= budget) {
+          payload.max_tokens = budget + 2048;
+        }
+        // Anthropic extended thinking requires temperature to be omitted or 1.
+      } else if (typeof params.temperature === 'number') {
+        payload.temperature = params.temperature;
+      }
+      return payload;
     };
-    if (systemParts.length > 0) body.system = systemParts.join('\n\n');
 
-    const effort = params.reasoningEffort;
-    if (effort && effort !== 'auto' && effort !== 'none') {
-      const budget = REASONING_BUDGET_TOKENS[effort];
-      body.thinking = { type: 'enabled', budget_tokens: budget };
-      if ((body.max_tokens as number) <= budget) {
-        body.max_tokens = budget + 2048;
-      }
-      // Anthropic extended thinking requires temperature to be omitted or 1.
-    } else if (typeof params.temperature === 'number') {
-      body.temperature = params.temperature;
-    }
-
-    const res = await fetchJsonWithTimeout(
+    let body = buildAnthropicPayload(useCacheControl);
+    let res = await fetchJsonWithTimeout(
       endpoint,
       { method: 'POST', headers, body: JSON.stringify(body) },
       DEFAULT_CALL_TIMEOUT_MS,
       apiKey,
     );
+    if (
+      !res.ok &&
+      useCacheControl &&
+      (res.status === 400 || res.status === 422) &&
+      /cache_control/i.test(res.rawText)
+    ) {
+      unsupportedAnthropicCacheControlTargets.add(targetKey);
+      body = buildAnthropicPayload(false);
+      res = await fetchJsonWithTimeout(
+        endpoint,
+        { method: 'POST', headers, body: JSON.stringify(body) },
+        DEFAULT_CALL_TIMEOUT_MS,
+        apiKey,
+      );
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
 
     const parsed = res.data as {
       content?: Array<{ type?: string; text?: string; thinking?: string }>;
       stop_reason?: string;
-      usage?: { input_tokens?: number; output_tokens?: number };
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number;
+      };
     };
 
     const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
@@ -456,16 +550,24 @@ export async function invokeExtraModel(
       .map((b) => b.thinking)
       .join('\n');
 
+    const cachedTokens = parsed?.usage?.cache_read_input_tokens;
+    const cacheCreationTokens = parsed?.usage?.cache_creation_input_tokens;
+    const promptTokens = parsed?.usage
+      ? (parsed.usage.input_tokens ?? 0) + (cachedTokens ?? 0) + (cacheCreationTokens ?? 0)
+      : undefined;
+
     return {
       text,
       reasoning: thinking.trim() ? thinking : undefined,
       finishReason: parsed?.stop_reason,
       usage: parsed?.usage
         ? {
-            promptTokens: parsed.usage.input_tokens,
+            promptTokens,
             completionTokens: parsed.usage.output_tokens,
-            totalTokens:
-              (parsed.usage.input_tokens ?? 0) + (parsed.usage.output_tokens ?? 0),
+            totalTokens: (promptTokens ?? 0) + (parsed.usage.output_tokens ?? 0),
+            cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
+            cacheCreationTokens:
+              typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
           }
         : undefined,
       latencyMs: Date.now() - startedAt,
@@ -538,7 +640,12 @@ export async function invokeExtraModel(
       finishReason?: string;
       content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     }>;
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      totalTokenCount?: number;
+      cachedContentTokenCount?: number;
+    };
   };
 
   const parts = parsed?.candidates?.[0]?.content?.parts ?? [];
@@ -560,6 +667,10 @@ export async function invokeExtraModel(
           promptTokens: parsed.usageMetadata.promptTokenCount,
           completionTokens: parsed.usageMetadata.candidatesTokenCount,
           totalTokens: parsed.usageMetadata.totalTokenCount,
+          cachedTokens:
+            typeof parsed.usageMetadata.cachedContentTokenCount === 'number'
+              ? parsed.usageMetadata.cachedContentTokenCount
+              : undefined,
         }
       : undefined,
     latencyMs: Date.now() - startedAt,

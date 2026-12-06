@@ -22,6 +22,7 @@ import {
   ALL_MODALITIES,
   ALL_REASONING_EFFORTS,
   ALL_UI_LANGUAGES,
+  type ChatMessage,
   type DispatchMode,
   type ModalityType,
   type ModelConfig,
@@ -107,14 +108,56 @@ function errorResult(message: string) {
   };
 }
 
+const MAX_SESSIONS = 50;
+const SESSION_TTL_MS = 60 * 60 * 1000;
+const MAX_SESSION_MESSAGES = 60;
+
+interface SessionState {
+  systemPrompt?: string;
+  messages: ChatMessage[];
+  turnCount: number;
+  updatedAt: number;
+}
+
+function derivePromptCacheKey(providerId: string, modelId: string, scope: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${providerId}::${modelId}::${scope}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `extra-model-${digest}`;
+}
+
+function pruneSessions(sessions: Map<string, SessionState>): void {
+  const now = Date.now();
+  for (const [key, state] of sessions.entries()) {
+    if (now - state.updatedAt > SESSION_TTL_MS) {
+      sessions.delete(key);
+    }
+  }
+  while (sessions.size > MAX_SESSIONS) {
+    let oldestKey: string | undefined;
+    let oldestTs = Infinity;
+    for (const [key, state] of sessions.entries()) {
+      if (state.updatedAt < oldestTs) {
+        oldestTs = state.updatedAt;
+        oldestKey = key;
+      }
+    }
+    if (!oldestKey) break;
+    sessions.delete(oldestKey);
+  }
+}
+
 async function main(): Promise<void> {
   const { dataDir, appHtmlPath } = parseCliArgs(process.argv.slice(2));
   const store = new ProviderStore(dataDir);
+  const sessions = new Map<string, SessionState>();
 
   const server = new McpServer(
     {
       name: 'extra-model',
-      version: '0.3.0',
+      version: '0.4.0',
     },
     {
       capabilities: {
@@ -275,11 +318,11 @@ async function main(): Promise<void> {
     {
       title: 'Call Extra Model',
       description:
-        'Invoke an enabled third-party model configured in Extra Model. Call list_extra_models first to verify exact provider, model ID, and enabled modalities.',
+        'Invoke an enabled third-party model configured in Extra Model. Call list_extra_models first to verify exact provider, model ID, and enabled modalities. Pass a stable sessionId across follow-up turns on the same task to keep multi-turn memory and maximize upstream prompt cache hit rates.',
       inputSchema: {
         provider: z.string().min(1).describe('Provider ID or exact provider name from list_extra_models'),
         model: z.string().min(1).describe('Enabled model ID under that provider'),
-        prompt: z.string().optional().describe('Single-turn user prompt (can be combined with messages)'),
+        prompt: z.string().optional().describe('Single-turn user prompt (can be combined with messages or sessionId)'),
         messages: z
           .array(
             z.object({
@@ -289,7 +332,28 @@ async function main(): Promise<void> {
           )
           .optional()
           .describe('Optional multi-turn conversation messages'),
-        systemPrompt: z.string().optional().describe('Optional system instruction'),
+        systemPrompt: z
+          .string()
+          .optional()
+          .describe('Optional system instruction (locked across turns when using sessionId unless changed)'),
+        sessionId: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            'Optional in-memory multi-turn session ID (scoped to provider + model). Reusing the same sessionId preserves conversation history and identical prompt prefixes for upstream prompt caching.',
+          ),
+        resetSession: z
+          .boolean()
+          .optional()
+          .describe('When true with sessionId, clears prior history for that session before sending this turn.'),
+        cacheKey: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('Optional explicit prompt cache routing key (auto-derived from sessionId or provider/model when omitted).'),
         imagePaths: z
           .array(z.string())
           .optional()
@@ -336,19 +400,110 @@ async function main(): Promise<void> {
         args.reasoningEffort ??
         (modelCfg.modalities.includes('reasoning') ? modelCfg.reasoningEffort : undefined);
 
+      const cleanSessionId = args.sessionId?.trim() || undefined;
+      const sessionKey = cleanSessionId
+        ? `${provider.id}::${modelCfg.id}::${cleanSessionId}`
+        : undefined;
+
+      pruneSessions(sessions);
+      if (sessionKey && args.resetSession) {
+        sessions.delete(sessionKey);
+      }
+      const existingSession = sessionKey ? sessions.get(sessionKey) : undefined;
+
+      // Build current turn input & combine with prior session history when sessionId is used.
+      let callSystemPrompt = args.systemPrompt?.trim() || undefined;
+      let callMessages = args.messages;
+      let callPrompt = args.prompt;
+      let newNonSystemTurnMessages: ChatMessage[] = [];
+
+      if (sessionKey) {
+        const inlineSystems: string[] = [];
+        const incoming: ChatMessage[] = [];
+        if (Array.isArray(args.messages)) {
+          for (const msg of args.messages) {
+            if (!msg.content.trim()) continue;
+            if (msg.role === 'system') {
+              inlineSystems.push(msg.content.trim());
+            } else {
+              incoming.push({ role: msg.role, content: msg.content });
+            }
+          }
+        }
+        if (args.prompt?.trim()) {
+          incoming.push({ role: 'user', content: args.prompt });
+        }
+        if (incoming.length === 0) {
+          return errorResult('Provide a non-empty "prompt" or non-system "messages" for this session turn.');
+        }
+
+        const mergedRequestedSystem = [callSystemPrompt, ...inlineSystems].filter(Boolean).join('\n\n') || undefined;
+        callSystemPrompt = mergedRequestedSystem ?? existingSession?.systemPrompt;
+        newNonSystemTurnMessages = incoming;
+        callMessages = [...(existingSession?.messages ?? []), ...incoming];
+        callPrompt = undefined;
+      }
+
+      const effectiveCacheKey =
+        args.cacheKey?.trim() ||
+        derivePromptCacheKey(
+          provider.id,
+          modelCfg.id,
+          cleanSessionId ? `session:${cleanSessionId}` : `sys:${callSystemPrompt ?? 'default'}`,
+        );
+
       try {
         const result = await invokeExtraModel(provider, modelCfg.id, {
-          prompt: args.prompt,
-          messages: args.messages,
-          systemPrompt: args.systemPrompt,
+          prompt: callPrompt,
+          messages: callMessages,
+          systemPrompt: callSystemPrompt,
           imagePaths: args.imagePaths,
           temperature: args.temperature,
           maxTokens: args.maxTokens,
           reasoningEffort: effectiveReasoning,
+          cacheKey: effectiveCacheKey,
         });
 
+        let sessionTurn: number | undefined;
+        if (sessionKey) {
+          const updatedMessages = [...(existingSession?.messages ?? []), ...newNonSystemTurnMessages];
+          if (result.text.trim()) {
+            updatedMessages.push({ role: 'assistant', content: result.text });
+          }
+          const trimmedMessages =
+            updatedMessages.length > MAX_SESSION_MESSAGES
+              ? updatedMessages.slice(updatedMessages.length - MAX_SESSION_MESSAGES)
+              : updatedMessages;
+          sessionTurn = (existingSession?.turnCount ?? 0) + 1;
+          sessions.set(sessionKey, {
+            systemPrompt: callSystemPrompt,
+            messages: trimmedMessages,
+            turnCount: sessionTurn,
+            updatedAt: Date.now(),
+          });
+          pruneSessions(sessions);
+        }
+
+        const cacheBits: string[] = [];
+        if (typeof result.usage?.cachedTokens === 'number' && result.usage.cachedTokens > 0) {
+          cacheBits.push(`cached: ${result.usage.cachedTokens}`);
+        }
+        if (
+          typeof result.usage?.cacheCreationTokens === 'number' &&
+          result.usage.cacheCreationTokens > 0
+        ) {
+          cacheBits.push(`cache_write: ${result.usage.cacheCreationTokens}`);
+        }
+        const tokenSegment = result.usage?.totalTokens
+          ? ` · ${result.usage.totalTokens} tokens${cacheBits.length > 0 ? ` (${cacheBits.join(', ')})` : ''}`
+          : cacheBits.length > 0
+            ? ` · ${cacheBits.join(', ')}`
+            : '';
+        const sessionSegment =
+          cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
+
         const parts: string[] = [
-          `[${provider.name} / ${modelCfg.id} · ${result.latencyMs}ms${result.usage?.totalTokens ? ` · ${result.usage.totalTokens} tokens` : ''}]`,
+          `[${provider.name} / ${modelCfg.id} · ${result.latencyMs}ms${tokenSegment}${sessionSegment}]`,
         ];
         if (result.reasoning) {
           parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);

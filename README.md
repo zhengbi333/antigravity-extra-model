@@ -25,10 +25,12 @@ Google Antigravity does not natively let you plug in your own third-party API UR
   Contains **zero** telemetry, analytics, or external upload code. API keys stay locally inside `${PLUGIN_DATA}/providers.json` (or env vars). All provider CRUD, connectivity checks, and `/models` fetches use `visibility: ["app"]` tools invisible to the LLM—**your raw API keys never enter the conversation context**.
 - **Auto Model Discovery, Modalities & 6-Tier Reasoning Effort**  
   One-click `/models` discovery + manual model additions, per-model enable/disable switches, modality tags (`text`, `vision`, `reasoning`, `tools`, `long_context`, `image_gen`), and per-model reasoning effort tiers (`auto`, `none`, `low`, `medium`, `high`, `xhigh`) mapped across OpenAI, Anthropic (`thinking.budget_tokens`), and Gemini (`thinkingConfig.thinkingBudget`).
-- **Smart Collaboration & `/swarm` Ready**  
-  Includes an always-on orchestration rule (`rules/AGENTS.md`), a dedicated subagent (`agents/extra-model-worker.md`), and a one-click topbar toggle between:
-  - **Auto (`智能协同`)**: Proactively delegates large architecture reviews, hard debugging, and `/swarm` heterogeneous worker roles to enabled extra models, choosing `low`/`medium`/`high`/`xhigh` dynamically when a model's tier is set to `auto`.
+- **Smart Collaboration, Light-Shell Subagent & `/swarm` Ready**  
+  Includes an always-on orchestration rule (`rules/AGENTS.md`), an ultra-lightweight worker subagent (`agents/extra-model-worker.md`, `flash_lite` shell delegating real reasoning to your third-party models), and a one-click topbar toggle between:
+  - **Auto (`智能协同`)**: Proactively delegates large architecture reviews, hard debugging, and `/swarm` Coordinator-bridged cross-model reviews to enabled extra models, choosing `low`/`medium`/`high`/`xhigh` dynamically when a model's tier is set to `auto`.
   - **Manual (`仅手动`)**: Calls third-party APIs only when you explicitly ask.
+- **Multi-Turn Sessions & Full-Protocol Prompt Caching**  
+  Supports optional in-memory `sessionId` continuity on `call_extra_model` so follow-up turns preserve identical prefixes for upstream caching, automatically sends OpenAI `prompt_cache_key` (with automatic retry fallback for older proxies) and Anthropic `cache_control: { type: "ephemeral" }` breakpoints, and reports cached/cache-write token counts directly in tool output.
 
 ---
 
