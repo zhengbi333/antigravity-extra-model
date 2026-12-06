@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,6 +37,29 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           ZIP_FILE="$(ls release/extra-model-*.zip | head -n 1)"
+          PREV_TAG="$(git tag --sort=-v:refname | grep -Fxv "${TAG}" | head -n 1 || true)"
+          TAG_MSG="$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)')"
+
+          {
+            if [ -n "${TAG_MSG}" ]; then
+              echo "## Highlights / 更新摘要"
+              echo ""
+              echo "${TAG_MSG}"
+              echo ""
+            fi
+            echo "## Changes / 变更列表"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              git log "${PREV_TAG}..${TAG}" --no-merges --pretty=format:"- %s (%h)"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            else
+              git log "${TAG}" -n 20 --no-merges --pretty=format:"- %s (%h)"
+              echo ""
+            fi
+          } > release_notes.md
+
           gh release create "${TAG}" "${ZIP_FILE}" \
             --title "${TAG} - Extra Model" \
-            --generate-notes
+            --notes-file release_notes.md
