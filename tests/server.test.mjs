@@ -65,24 +65,70 @@ async function startMockUpstream() {
         res.end(JSON.stringify({ error: { message: 'Unknown parameter: prompt_cache_key' } }));
         return;
       }
+      if (lastMsg === 'reject-stream-options' && payload.stream_options) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: 'Unsupported parameter: stream_options' } }));
+        return;
+      }
+      if (lastMsg === 'require-adaptive-openai' && payload.reasoning_effort) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                'claude-fable-5-2 requires adaptive thinking; omit thinking or use ***.type=adaptive and output_config.effort',
+            },
+          }),
+        );
+        return;
+      }
+      if (lastMsg === 'trigger-slow-timeout') {
+        const delayTimer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'too-late' } }] }));
+          }
+        }, 7000);
+        req.on('close', () => clearTimeout(delayTimer));
+        return;
+      }
       const isMultiTurn = payload.messages.filter((m) => m.role !== 'system').length >= 3;
+      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:${lastMsg}`;
+      const usageObj = {
+        prompt_tokens: isMultiTurn ? 1500 : 10,
+        completion_tokens: 5,
+        total_tokens: isMultiTurn ? 1505 : 15,
+        prompt_tokens_details: { cached_tokens: isMultiTurn ? 1280 : 0 },
+      };
+
+      if (payload.stream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        const mid = Math.floor(contentText.length / 2);
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'mock-' } }] })}\r\n\r\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'thought', content: contentText.slice(0, mid) } }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: contentText.slice(mid) }, finish_reason: 'stop' }] })}\n\n`,
+        );
+        res.write(`data: ${JSON.stringify({ choices: [], usage: usageObj })}\n\n`);
+        res.end('data: [DONE]\n\n');
+        return;
+      }
+
       res.end(
         JSON.stringify({
           choices: [
             {
               finish_reason: 'stop',
               message: {
-                content: `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:${lastMsg}`,
+                content: contentText,
                 reasoning_content: 'mock-thought',
               },
             },
           ],
-          usage: {
-            prompt_tokens: isMultiTurn ? 1500 : 10,
-            completion_tokens: 5,
-            total_tokens: isMultiTurn ? 1505 : 15,
-            prompt_tokens_details: { cached_tokens: isMultiTurn ? 1280 : 0 },
-          },
+          usage: usageObj,
         }),
       );
       return;
@@ -99,21 +145,85 @@ async function startMockUpstream() {
       const msgCached =
         Array.isArray(lastContent) && lastContent.at(-1)?.cache_control?.type === 'ephemeral';
       const isMultiTurn = payload.messages.length >= 3;
+      const lastAntText =
+        typeof lastContent === 'string'
+          ? lastContent
+          : Array.isArray(lastContent)
+            ? lastContent.at(-1)?.text
+            : '';
+      if (lastAntText === 'require-adaptive-anthropic' && payload.thinking?.type === 'enabled') {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                'requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort',
+            },
+          }),
+        );
+        return;
+      }
+      const thinkingDesc =
+        payload.thinking?.type === 'adaptive'
+          ? `adaptive:${payload.output_config?.effort ?? 'unset'}`
+          : String(payload.thinking?.budget_tokens ?? 'none');
+      const answerText = `anthropic-ok:${payload.model}:budget=${thinkingDesc}:max=${payload.max_tokens}:sysCache=${sysCached}:msgCache=${msgCached}:turns=${payload.messages.length}`;
+      const usageObj = {
+        input_tokens: 8,
+        output_tokens: 4,
+        cache_read_input_tokens: isMultiTurn ? 1024 : 0,
+        cache_creation_input_tokens: isMultiTurn ? 128 : 1024,
+      };
+
+      if (payload.stream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.write(
+          `event: message_start\ndata: ${JSON.stringify({
+            type: 'message_start',
+            message: {
+              usage: {
+                input_tokens: usageObj.input_tokens,
+                cache_read_input_tokens: usageObj.cache_read_input_tokens,
+                cache_creation_input_tokens: usageObj.cache_creation_input_tokens,
+              },
+            },
+          })}\n\n`,
+        );
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: 'content_block_delta',
+            delta: { type: 'thinking_delta', thinking: 'ant-thinking' },
+          })}\n\n`,
+        );
+        const mid = Math.floor(answerText.length / 2);
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: 'content_block_delta',
+            delta: { type: 'text_delta', text: answerText.slice(0, mid) },
+          })}\n\n`,
+        );
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: 'content_block_delta',
+            delta: { type: 'text_delta', text: answerText.slice(mid) },
+          })}\n\n`,
+        );
+        res.write(
+          `event: message_delta\ndata: ${JSON.stringify({
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: usageObj.output_tokens },
+          })}\n\n`,
+        );
+        res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+        return;
+      }
+
       res.end(
         JSON.stringify({
           stop_reason: 'end_turn',
-          content: [
-            {
-              type: 'text',
-              text: `anthropic-ok:${payload.model}:budget=${payload.thinking?.budget_tokens ?? 'none'}:max=${payload.max_tokens}:sysCache=${sysCached}:msgCache=${msgCached}:turns=${payload.messages.length}`,
-            },
-          ],
-          usage: {
-            input_tokens: 8,
-            output_tokens: 4,
-            cache_read_input_tokens: isMultiTurn ? 1024 : 0,
-            cache_creation_input_tokens: isMultiTurn ? 128 : 1024,
-          },
+          content: [{ type: 'text', text: answerText }],
+          usage: usageObj,
         }),
       );
       return;
@@ -124,26 +234,43 @@ async function startMockUpstream() {
       assert.equal(req.headers['x-goog-api-key'], 'test-gemini-secret');
       const payload = JSON.parse(bodyText);
       assert.ok(Array.isArray(payload.contents) && payload.contents.length > 0, 'Gemini contents must not be empty');
+      const answerText = `gemini-ok:budget=${payload.generationConfig?.thinkingConfig?.thinkingBudget ?? 'unset'}`;
+      const usageMetadata = {
+        promptTokenCount: 3,
+        candidatesTokenCount: 2,
+        totalTokenCount: 5,
+        cachedContentTokenCount: 2,
+      };
+
+      if (url.includes(':streamGenerateContent')) {
+        assert.ok(url.includes('alt=sse'), 'Gemini streaming endpoint must include alt=sse');
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.write(
+          `data: ${JSON.stringify({
+            candidates: [{ content: { parts: [{ thought: true, text: 'gem-thought' }] } }],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            candidates: [{ finishReason: 'STOP', content: { parts: [{ text: answerText }] } }],
+            usageMetadata,
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
       res.end(
         JSON.stringify({
           candidates: [
             {
               finishReason: 'STOP',
               content: {
-                parts: [
-                  {
-                    text: `gemini-ok:budget=${payload.generationConfig?.thinkingConfig?.thinkingBudget ?? 'unset'}`,
-                  },
-                ],
+                parts: [{ text: answerText }],
               },
             },
           ],
-          usageMetadata: {
-            promptTokenCount: 3,
-            candidatesTokenCount: 2,
-            totalTokenCount: 5,
-            cachedContentTokenCount: 2,
-          },
+          usageMetadata,
         }),
       );
       return;
@@ -202,13 +329,30 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     const setUpdateTool = toolsList.tools.find((t) => t.name === 'app_set_update_settings');
     assert.deepEqual(setUpdateTool?._meta?.ui?.visibility, ['app']);
 
-    // Verify default dispatchMode is 'auto', language is 'auto', and update autoCheck is true (12h)
+    // Verify default dispatchMode is 'auto', language is 'auto', stream is true, timeout is 180s, and update autoCheck is true (12h)
     const initialAppState = await client.callTool({ name: 'app_get_state', arguments: {} });
     assert.equal(initialAppState.structuredContent.dispatchMode, 'auto');
     assert.equal(initialAppState.structuredContent.language, 'auto');
+    assert.equal(initialAppState.structuredContent.stream, true);
+    assert.equal(initialAppState.structuredContent.requestTimeoutSeconds, 180);
     assert.equal(initialAppState.structuredContent.update.autoCheck, true);
     assert.equal(initialAppState.structuredContent.update.checkIntervalHours, 12);
     assert.equal(initialAppState.structuredContent.update.hasUpdate, false);
+
+    // Verify app_set_call_settings tool visibility and persistence
+    const setCallTool = toolsList.tools.find((t) => t.name === 'app_set_call_settings');
+    assert.deepEqual(setCallTool?._meta?.ui?.visibility, ['app']);
+    const savedCallSettings = await client.callTool({
+      name: 'app_set_call_settings',
+      arguments: { stream: false, requestTimeoutSeconds: 240 },
+    });
+    assert.equal(savedCallSettings.structuredContent.stream, false);
+    assert.equal(savedCallSettings.structuredContent.requestTimeoutSeconds, 240);
+    // Restore default stream=true and 180s timeout before running default-streaming suite
+    await client.callTool({
+      name: 'app_set_call_settings',
+      arguments: { stream: true, requestTimeoutSeconds: 180 },
+    });
 
     // Auto update check (first time -> due) fetches latest release & notes
     const firstCheck = await client.callTool({
@@ -353,14 +497,41 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     });
     assert.equal(visionBlocked.isError, true);
 
-    // Call enabled OpenAI model without explicit reasoningEffort -> inherits model default 'high'
+    // Call enabled OpenAI model without explicit reasoningEffort -> inherits model default 'high' & defaults to SSE streaming
     const openaiRes = await client.callTool({
       name: 'call_extra_model',
       arguments: { provider: 'Mock OpenAI', model: 'gpt-4o-mini', prompt: 'hello' },
     });
     assert.equal(openaiRes.isError, undefined);
+    assert.ok(openaiRes.content[0].text.includes('· stream ·'));
     assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:hello'));
     assert.ok(openaiRes.content[0].text.includes('mock-thought'));
+
+    // Switching UI global transport to sync (non-streaming) changes default mode cleanly
+    await client.callTool({
+      name: 'app_set_call_settings',
+      arguments: { stream: false },
+    });
+    const syncRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: 'Mock OpenAI', model: 'gpt-4o-mini', prompt: 'sync-check' },
+    });
+    assert.equal(syncRes.isError, undefined);
+    assert.ok(syncRes.content[0].text.includes('· sync ·'));
+    assert.ok(syncRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:sync-check'));
+    await client.callTool({
+      name: 'app_set_call_settings',
+      arguments: { stream: true },
+    });
+
+    // Fallback: if upstream rejects stream_options in SSE mode, retry cleanly without it
+    const streamOptsFallback = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: 'Mock OpenAI', model: 'gpt-4o-mini', prompt: 'reject-stream-options' },
+    });
+    assert.equal(streamOptsFallback.isError, undefined);
+    assert.ok(streamOptsFallback.content[0].text.includes('· stream ·'));
+    assert.ok(streamOptsFallback.content[0].text.includes('reject-stream-options'));
 
     // Multi-turn sessionId preserves prefix, reports cached tokens, and supports resetSession
     const sessTurn1 = await client.callTool({
@@ -417,6 +588,18 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     assert.equal(fallbackRes.isError, undefined);
     assert.ok(fallbackRes.content[0].text.includes('cacheKey=no:reject-cache-key'));
 
+    const adaptiveOpenaiFallback = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: 'Mock OpenAI',
+        model: 'gpt-4o-mini',
+        reasoningEffort: 'low',
+        prompt: 'require-adaptive-openai',
+      },
+    });
+    assert.equal(adaptiveOpenaiFallback.isError, undefined);
+    assert.ok(adaptiveOpenaiFallback.content[0].text.includes(':unset:msgs=1:'));
+
     // 6. Test Anthropic & Gemini protocols with configured default reasoningEffort
     const saveAnthropic = await client.callTool({
       name: 'app_save_provider',
@@ -470,6 +653,17 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     assert.ok(antRes2.content[0].text.includes('sysCache=true:msgCache=true:turns=3'));
     assert.ok(antRes2.content[0].text.includes('cached: 1024'));
     assert.ok(antRes2.content[0].text.includes('session: ant-cache (turn 2)'));
+
+    const adaptiveAntRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: antId,
+        model: 'claude-sonnet',
+        prompt: 'require-adaptive-anthropic',
+      },
+    });
+    assert.equal(adaptiveAntRes.isError, undefined);
+    assert.ok(adaptiveAntRes.content[0].text.includes(':budget=adaptive:medium:'));
 
     const saveGemini = await client.callTool({
       name: 'app_save_provider',
@@ -599,6 +793,27 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     } finally {
       await fs.rm(externalWorkDir, { recursive: true, force: true });
     }
+
+    // 10. Configurable max timeout wait (e.g. 5s) aborts stalled upstream cleanly without leaking API key
+    await client.callTool({
+      name: 'app_set_call_settings',
+      arguments: { requestTimeoutSeconds: 5 },
+    });
+    const timeoutRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-4o-mini',
+        prompt: 'trigger-slow-timeout',
+      },
+    });
+    assert.equal(timeoutRes.isError, true);
+    assert.match(timeoutRes.content[0].text, /max wait timeout of 5s/i);
+    assert.ok(!timeoutRes.content[0].text.includes('test-openai-secret'));
+    await client.callTool({
+      name: 'app_set_call_settings',
+      arguments: { requestTimeoutSeconds: 180 },
+    });
   } finally {
     await client.close();
     await mock.close();

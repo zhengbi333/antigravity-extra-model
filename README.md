@@ -31,6 +31,8 @@ Google Antigravity does not natively let you plug in your own third-party API UR
   - **Manual (`仅手动`)**: Calls third-party APIs only when you explicitly ask.
 - **Multi-Turn Sessions & Full-Protocol Prompt Caching**  
   Supports optional in-memory `sessionId` continuity and zero-copy `filePaths` on `call_extra_model` so follow-up turns preserve identical prefixes for upstream caching without spending Antigravity tokens copying code, automatically sends OpenAI `prompt_cache_key` (with fallback retry) and Anthropic `cache_control: { type: "ephemeral" }` breakpoints, and reports cached/cache-write token counts directly in tool output.
+- **Streaming-First Transport & Configurable Max Timeout**  
+  Uses SSE streaming (`Stream`) **by default** across OpenAI-compatible, Anthropic, and Gemini endpoints (resembling chunks cleanly in-process so proxies don't time out during deep reasoning or long generations), paired with a topbar **`Stream | Sync`** switch, automatic JSON/`stream_options` fallback, and a configurable **Max Wait Timeout** (`5`–`3600` seconds, default `180s`).
 - **Built-in Release Update Self-Check (Opt-Out Anytime)**  
   Checks GitHub public Releases every 12 hours when you open the panel (zero background daemon, zero user/config/key data sent—can be turned off with one click). When a newer release exists, shows a red-dot indicator, full release notes, and a one-click copyable upgrade prompt for Antigravity Agent, plus a manual **Check Now** button.
 

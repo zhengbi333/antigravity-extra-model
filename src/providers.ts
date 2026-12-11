@@ -15,16 +15,18 @@ const REASONING_BUDGET_TOKENS: Record<Exclude<ReasoningEffort, 'auto' | 'none'>,
   high: 16384,
   xhigh: 32768,
 };
-import { resolveProviderApiKey } from './store.js';
+import { normalizeTimeoutSeconds, resolveProviderApiKey } from './store.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHED_FILES = 10;
 const MAX_ATTACHED_FILE_BYTES = 256 * 1024;
 const MAX_ATTACHED_TOTAL_BYTES = 512 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
-const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 const unsupportedCacheKeyTargets = new Set<string>();
+const unsupportedStreamOptionsTargets = new Set<string>();
+const unsupportedReasoningEffortTargets = new Set<string>();
 const unsupportedAnthropicCacheControlTargets = new Set<string>();
+const adaptiveAnthropicThinkingTargets = new Set<string>();
 
 const BLOCKED_SECRET_BASENAME_PATTERNS: readonly RegExp[] = [
   /^\.env(\..+)?$/i,
@@ -230,16 +232,33 @@ function redactErrorText(text: string, secret: string): string {
   return text.split(secret).join('[REDACTED]');
 }
 
-async function fetchJsonWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
+function createDeadline(timeoutMs: number): {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    controller.abort();
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    timedOut: () => expired,
+    dispose: () => clearTimeout(timer),
+  };
+}
+
+function formatTimeoutError(timeoutMs: number): Error {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+  return new Error(`Request exceeded max wait timeout of ${seconds}s`);
+}
+
+async function readHttpFailure(
+  response: Response,
   secretToRedact: string,
-): Promise<{ ok: boolean; status: number; data: unknown; rawText: string }> {
-  const response = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+): Promise<{ ok: false; status: number; data: unknown; rawText: string }> {
   const rawText = await response.text();
   let data: unknown = null;
   try {
@@ -247,15 +266,207 @@ async function fetchJsonWithTimeout(
   } catch {
     data = null;
   }
-  if (!response.ok) {
-    const safeBody = redactErrorText(rawText, secretToRedact).slice(0, 600);
-    const extracted =
-      (data as { error?: { message?: string }; message?: string } | null)?.error?.message ??
-      (data as { message?: string } | null)?.message;
-    const msg = extracted ? redactErrorText(String(extracted), secretToRedact) : safeBody || response.statusText;
-    return { ok: false, status: response.status, data, rawText: msg };
+  const safeBody = redactErrorText(rawText, secretToRedact).slice(0, 600);
+  const extracted =
+    (data as { error?: { message?: string }; message?: string } | null)?.error?.message ??
+    (data as { message?: string } | null)?.message;
+  const msg = extracted
+    ? redactErrorText(String(extracted), secretToRedact)
+    : safeBody || response.statusText;
+  return { ok: false, status: response.status, data, rawText: msg };
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  secretToRedact: string,
+): Promise<{ ok: boolean; status: number; data: unknown; rawText: string }> {
+  const deadline = createDeadline(timeoutMs);
+  try {
+    const response = await fetch(url, {
+      ...init,
+      signal: deadline.signal,
+    });
+    if (!response.ok) {
+      return await readHttpFailure(response, secretToRedact);
+    }
+    const rawText = await response.text();
+    let data: unknown = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
+    return { ok: true, status: response.status, data, rawText };
+  } catch (err) {
+    if (deadline.timedOut()) {
+      throw formatTimeoutError(timeoutMs);
+    }
+    throw new Error(redactErrorText((err as Error).message || String(err), secretToRedact));
+  } finally {
+    deadline.dispose();
   }
-  return { ok: true, status: response.status, data, rawText };
+}
+
+interface SseEvent {
+  event: string;
+  data: string;
+}
+
+type StreamOrJsonResult =
+  | { ok: false; status: number; data: unknown; rawText: string }
+  | { ok: true; mode: 'sse'; events: SseEvent[] }
+  | { ok: true; mode: 'json'; data: unknown };
+
+async function fetchSseOrJsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  secretToRedact: string,
+  onEvent?: (evt: SseEvent) => void,
+): Promise<StreamOrJsonResult> {
+  const deadline = createDeadline(timeoutMs);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const headers = new Headers(init.headers);
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'text/event-stream, application/json');
+    }
+    const response = await fetch(url, {
+      ...init,
+      headers,
+      signal: deadline.signal,
+    });
+    if (!response.ok) {
+      return await readHttpFailure(response, secretToRedact);
+    }
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+      const rawText = await response.text();
+      let data: unknown = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        throw new Error(`Invalid JSON response from upstream (${rawText.slice(0, 200)})`);
+      }
+      return { ok: true, mode: 'json', data };
+    }
+
+    if (!response.body) {
+      return { ok: true, mode: 'sse', events: [] };
+    }
+
+    reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let lineBuffer = '';
+    let currentEvent = '';
+    let dataLines: string[] = [];
+    const collected: SseEvent[] = [];
+    let sseEventCount = 0;
+    const rawNonSseLines: string[] = [];
+    let finished = false;
+
+    const flushEvent = () => {
+      if (dataLines.length === 0) {
+        currentEvent = '';
+        return;
+      }
+      const dataStr = dataLines.join('\n');
+      const evtName = currentEvent;
+      currentEvent = '';
+      dataLines = [];
+      if (dataStr === '[DONE]') {
+        finished = true;
+        return;
+      }
+      sseEventCount += 1;
+      const evt: SseEvent = { event: evtName, data: dataStr };
+      if (onEvent) {
+        onEvent(evt);
+      } else {
+        collected.push(evt);
+      }
+    };
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line === '') {
+        flushEvent();
+        return;
+      }
+      if (line.startsWith(':')) {
+        return;
+      }
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+        return;
+      }
+      if (line.startsWith('data:')) {
+        const val = line[5] === ' ' ? line.slice(6) : line.slice(5);
+        dataLines.push(val);
+        return;
+      }
+      if (sseEventCount === 0 && rawNonSseLines.length < 200) {
+        rawNonSseLines.push(line);
+      }
+    };
+
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      lineBuffer += decoder.decode(value, { stream: true });
+      let newlineIdx = lineBuffer.indexOf('\n');
+      while (newlineIdx !== -1 && !finished) {
+        const line = lineBuffer.slice(0, newlineIdx);
+        lineBuffer = lineBuffer.slice(newlineIdx + 1);
+        processLine(line);
+        newlineIdx = lineBuffer.indexOf('\n');
+      }
+    }
+
+    if (!finished) {
+      lineBuffer += decoder.decode();
+      if (lineBuffer.length > 0) {
+        for (const rem of lineBuffer.split('\n')) {
+          if (finished) break;
+          processLine(rem);
+        }
+      }
+      if (!finished) {
+        flushEvent();
+      }
+    }
+
+    if (finished) {
+      await reader.cancel().catch(() => {});
+    }
+
+    if (sseEventCount === 0 && rawNonSseLines.length > 0) {
+      const rawJoined = rawNonSseLines.join('\n').trim();
+      if (rawJoined.startsWith('{') || rawJoined.startsWith('[')) {
+        try {
+          const fallbackJson = JSON.parse(rawJoined) as unknown;
+          return { ok: true, mode: 'json', data: fallbackJson };
+        } catch {
+          // Fall through as empty SSE if not valid JSON
+        }
+      }
+    }
+
+    return { ok: true, mode: 'sse', events: collected };
+  } catch (err) {
+    if (reader) {
+      await reader.cancel().catch(() => {});
+    }
+    if (deadline.timedOut()) {
+      throw formatTimeoutError(timeoutMs);
+    }
+    throw new Error(redactErrorText((err as Error).message || String(err), secretToRedact));
+  } finally {
+    deadline.dispose();
+  }
 }
 
 function buildAuthHeaders(protocol: ProtocolType, apiKey: string): Record<string, string> {
@@ -443,6 +654,92 @@ function extractOpenAITextContent(content: unknown): string {
 /**
  * Invokes an enabled model on a configured upstream provider.
  */
+export type OpenAIRawUsage = {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+    cache_creation_tokens?: number;
+  };
+};
+
+function buildOpenAIUsage(raw?: OpenAIRawUsage): InvokeModelResult['usage'] | undefined {
+  if (!raw) return undefined;
+  const cachedTokens =
+    raw.prompt_tokens_details?.cached_tokens ??
+    raw.prompt_cache_hit_tokens ??
+    raw.cache_read_input_tokens;
+  const cacheCreationTokens =
+    raw.cache_creation_input_tokens ?? raw.prompt_tokens_details?.cache_creation_tokens;
+  return {
+    promptTokens: raw.prompt_tokens,
+    completionTokens: raw.completion_tokens,
+    totalTokens: raw.total_tokens,
+    cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
+    cacheCreationTokens:
+      typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
+  };
+}
+
+type AnthropicRawUsage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+};
+
+function buildAnthropicUsage(raw?: AnthropicRawUsage): InvokeModelResult['usage'] | undefined {
+  if (!raw) return undefined;
+  const cachedTokens = raw.cache_read_input_tokens;
+  const cacheCreationTokens = raw.cache_creation_input_tokens;
+  const promptTokens = (raw.input_tokens ?? 0) + (cachedTokens ?? 0) + (cacheCreationTokens ?? 0);
+  const completionTokens = raw.output_tokens;
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + (completionTokens ?? 0),
+    cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
+    cacheCreationTokens:
+      typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
+  };
+}
+
+interface GeminiCandidateResponse {
+  candidates?: Array<{
+    finishReason?: string;
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+    cachedContentTokenCount?: number;
+  };
+  error?: { message?: string };
+}
+
+function buildGeminiUsage(
+  meta?: GeminiCandidateResponse['usageMetadata'],
+): InvokeModelResult['usage'] | undefined {
+  if (!meta) return undefined;
+  return {
+    promptTokens: meta.promptTokenCount,
+    completionTokens: meta.candidatesTokenCount,
+    totalTokens: meta.totalTokenCount,
+    cachedTokens:
+      typeof meta.cachedContentTokenCount === 'number'
+        ? meta.cachedContentTokenCount
+        : undefined,
+  };
+}
+
+/**
+ * Invokes an enabled model on a configured upstream provider.
+ */
 export async function invokeExtraModel(
   provider: ProviderConfig,
   modelId: string,
@@ -452,6 +749,8 @@ export async function invokeExtraModel(
   const headers = buildAuthHeaders(provider.protocol, apiKey);
   const messages = normalizeMessages(params);
   const images = await resolveImages(params.imagePaths);
+  const stream = params.stream !== false;
+  const callTimeoutMs = normalizeTimeoutSeconds(params.timeoutSeconds) * 1000;
   const startedAt = Date.now();
 
   if (provider.protocol === 'openai') {
@@ -480,89 +779,193 @@ export async function invokeExtraModel(
       }
     });
 
-    const body: Record<string, unknown> = {
-      model: modelId,
-      messages: payloadMessages,
-    };
-    if (typeof params.temperature === 'number') body.temperature = params.temperature;
-    if (typeof params.maxTokens === 'number') body.max_tokens = params.maxTokens;
-    if (params.reasoningEffort && params.reasoningEffort !== 'auto') {
-      body.reasoning_effort = params.reasoningEffort;
-    }
     const targetKey = `${provider.id}::${modelId}`;
-    const sentCacheKey = Boolean(params.cacheKey && !unsupportedCacheKeyTargets.has(targetKey));
-    if (sentCacheKey) {
-      body.prompt_cache_key = params.cacheKey;
-    }
-
-    let res = await fetchJsonWithTimeout(
-      endpoint,
-      { method: 'POST', headers, body: JSON.stringify(body) },
-      DEFAULT_CALL_TIMEOUT_MS,
-      apiKey,
+    let useCacheKey = Boolean(params.cacheKey && !unsupportedCacheKeyTargets.has(targetKey));
+    let useStreamOptions = Boolean(stream && !unsupportedStreamOptionsTargets.has(targetKey));
+    let useReasoningEffort = Boolean(
+      params.reasoningEffort &&
+        params.reasoningEffort !== 'auto' &&
+        !unsupportedReasoningEffortTargets.has(targetKey),
     );
-    if (
-      !res.ok &&
-      sentCacheKey &&
-      (res.status === 400 || res.status === 422) &&
-      /prompt_cache_key|unknown|unrecognized|extra_forbidden|additional properties/i.test(res.rawText)
-    ) {
-      unsupportedCacheKeyTargets.add(targetKey);
-      delete body.prompt_cache_key;
-      res = await fetchJsonWithTimeout(
-        endpoint,
-        { method: 'POST', headers, body: JSON.stringify(body) },
-        DEFAULT_CALL_TIMEOUT_MS,
-        apiKey,
-      );
-    }
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
 
-    const parsed = res.data as {
-      choices?: Array<{
-        finish_reason?: string;
-        message?: { content?: unknown; reasoning_content?: string; reasoning?: string };
-      }>;
-      usage?: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        total_tokens?: number;
-        prompt_cache_hit_tokens?: number;
-        cache_read_input_tokens?: number;
-        cache_creation_input_tokens?: number;
-        prompt_tokens_details?: {
-          cached_tokens?: number;
-          cache_creation_tokens?: number;
-        };
+    const buildOpenAIBody = () => {
+      const body: Record<string, unknown> = {
+        model: modelId,
+        messages: payloadMessages,
+      };
+      if (typeof params.temperature === 'number') body.temperature = params.temperature;
+      if (typeof params.maxTokens === 'number') body.max_tokens = params.maxTokens;
+      if (useReasoningEffort && params.reasoningEffort && params.reasoningEffort !== 'auto') {
+        body.reasoning_effort = params.reasoningEffort;
+      }
+      if (useCacheKey && params.cacheKey) {
+        body.prompt_cache_key = params.cacheKey;
+      }
+      if (stream) {
+        body.stream = true;
+        if (useStreamOptions) {
+          body.stream_options = { include_usage: true };
+        }
+      }
+      return body;
+    };
+
+    const handleOpenAICompatFallback = (status: number, rawText: string): boolean => {
+      if (status !== 400 && status !== 422) return false;
+      let changed = false;
+      if (
+        useStreamOptions &&
+        /stream_options|include_usage|unknown|unrecognized|extra_forbidden|additional properties/i.test(
+          rawText,
+        )
+      ) {
+        unsupportedStreamOptionsTargets.add(targetKey);
+        useStreamOptions = false;
+        changed = true;
+      }
+      if (
+        useCacheKey &&
+        /prompt_cache_key|unknown|unrecognized|extra_forbidden|additional properties/i.test(
+          rawText,
+        )
+      ) {
+        unsupportedCacheKeyTargets.add(targetKey);
+        useCacheKey = false;
+        changed = true;
+      }
+      if (
+        useReasoningEffort &&
+        /reasoning_effort|adaptive thinking|output_config\.effort|thinking\b|unsupported.*reasoning/i.test(
+          rawText,
+        )
+      ) {
+        unsupportedReasoningEffortTargets.add(targetKey);
+        useReasoningEffort = false;
+        changed = true;
+      }
+      return changed;
+    };
+
+    const parseOpenAIJsonResult = (data: unknown): InvokeModelResult => {
+      const parsed = data as {
+        error?: { message?: string };
+        choices?: Array<{
+          finish_reason?: string;
+          message?: { content?: unknown; reasoning_content?: string; reasoning?: string };
+        }>;
+        usage?: OpenAIRawUsage;
+      };
+      if (parsed?.error?.message) {
+        throw new Error(redactErrorText(parsed.error.message, apiKey));
+      }
+      const choice = parsed?.choices?.[0];
+      const text = extractOpenAITextContent(choice?.message?.content);
+      const reasoning = choice?.message?.reasoning_content ?? choice?.message?.reasoning;
+      return {
+        text,
+        reasoning: typeof reasoning === 'string' && reasoning.trim() ? reasoning : undefined,
+        finishReason: choice?.finish_reason,
+        streamed: false,
+        usage: buildOpenAIUsage(parsed?.usage),
+        latencyMs: Date.now() - startedAt,
       };
     };
 
-    const choice = parsed?.choices?.[0];
-    const text = extractOpenAITextContent(choice?.message?.content);
-    const reasoning = choice?.message?.reasoning_content ?? choice?.message?.reasoning;
-    const cachedTokens =
-      parsed?.usage?.prompt_tokens_details?.cached_tokens ??
-      parsed?.usage?.prompt_cache_hit_tokens ??
-      parsed?.usage?.cache_read_input_tokens;
-    const cacheCreationTokens =
-      parsed?.usage?.cache_creation_input_tokens ??
-      parsed?.usage?.prompt_tokens_details?.cache_creation_tokens;
-    return {
-      text,
-      reasoning: typeof reasoning === 'string' && reasoning.trim() ? reasoning : undefined,
-      finishReason: choice?.finish_reason,
-      usage: parsed?.usage
-        ? {
-            promptTokens: parsed.usage.prompt_tokens,
-            completionTokens: parsed.usage.completion_tokens,
-            totalTokens: parsed.usage.total_tokens,
-            cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
-            cacheCreationTokens:
-              typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
-          }
-        : undefined,
-      latencyMs: Date.now() - startedAt,
+    if (!stream) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const res = await fetchJsonWithTimeout(
+          endpoint,
+          { method: 'POST', headers, body: JSON.stringify(buildOpenAIBody()) },
+          callTimeoutMs,
+          apiKey,
+        );
+        if (res.ok) return parseOpenAIJsonResult(res.data);
+        if (!handleOpenAICompatFallback(res.status, res.rawText)) {
+          throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+        }
+      }
+      throw new Error('Failed invoking OpenAI endpoint after parameter compatibility retries.');
+    }
+
+    const executeOpenAIStream = () => {
+      const textParts: string[] = [];
+      const reasoningParts: string[] = [];
+      let finishReason: string | undefined;
+      let lastUsage: OpenAIRawUsage | undefined;
+
+      const onEvent = (evt: SseEvent) => {
+        let chunk: {
+          error?: { message?: string };
+          choices?: Array<{
+            finish_reason?: string | null;
+            delta?: { content?: unknown; reasoning_content?: string; reasoning?: string };
+            message?: { content?: unknown; reasoning_content?: string; reasoning?: string };
+          }>;
+          usage?: OpenAIRawUsage | null;
+        };
+        try {
+          chunk = JSON.parse(evt.data);
+        } catch {
+          return;
+        }
+        if (chunk?.error?.message) {
+          throw new Error(redactErrorText(chunk.error.message, apiKey));
+        }
+        const choice = chunk?.choices?.[0];
+        if (choice?.delta) {
+          const dText = extractOpenAITextContent(choice.delta.content);
+          if (dText) textParts.push(dText);
+          const dReason = choice.delta.reasoning_content ?? choice.delta.reasoning;
+          if (typeof dReason === 'string' && dReason) reasoningParts.push(dReason);
+        } else if (choice?.message && textParts.length === 0) {
+          const mText = extractOpenAITextContent(choice.message.content);
+          if (mText) textParts.push(mText);
+          const mReason = choice.message.reasoning_content ?? choice.message.reasoning;
+          if (typeof mReason === 'string' && mReason) reasoningParts.push(mReason);
+        }
+        if (choice?.finish_reason) {
+          finishReason = choice.finish_reason;
+        }
+        if (chunk?.usage) {
+          lastUsage = chunk.usage;
+        }
+      };
+
+      return {
+        run: () =>
+          fetchSseOrJsonWithTimeout(
+            endpoint,
+            { method: 'POST', headers, body: JSON.stringify(buildOpenAIBody()) },
+            callTimeoutMs,
+            apiKey,
+            onEvent,
+          ),
+        finalize: (resData?: unknown): InvokeModelResult => {
+          if (resData !== undefined) return parseOpenAIJsonResult(resData);
+          const reasoning = reasoningParts.join('');
+          return {
+            text: textParts.join(''),
+            reasoning: reasoning.trim() ? reasoning : undefined,
+            finishReason,
+            streamed: true,
+            usage: buildOpenAIUsage(lastUsage),
+            latencyMs: Date.now() - startedAt,
+          };
+        },
+      };
     };
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const streamRun = executeOpenAIStream();
+      const res = await streamRun.run();
+      if (res.ok) {
+        return res.mode === 'json' ? streamRun.finalize(res.data) : streamRun.finalize();
+      }
+      if (!handleOpenAICompatFallback(res.status, res.rawText)) {
+        throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+      }
+    }
+    throw new Error('Failed invoking OpenAI endpoint after parameter compatibility retries.');
   }
 
   if (provider.protocol === 'anthropic') {
@@ -586,14 +989,15 @@ export async function invokeExtraModel(
     const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
     const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
     const targetKey = `${provider.id}::${modelId}`;
-    const useCacheControl = !unsupportedAnthropicCacheControlTargets.has(targetKey);
+    let useCacheControl = !unsupportedAnthropicCacheControlTargets.has(targetKey);
+    let useAdaptiveThinking = adaptiveAnthropicThinkingTargets.has(targetKey);
 
-    const buildAnthropicPayload = (withCacheControl: boolean): Record<string, unknown> => {
+    const buildAnthropicPayload = (): Record<string, unknown> => {
       const anthropicMessages = nonSystem.map((msg, idx) => {
         // Place ephemeral breakpoints on the latest message (to write cache for next turn)
         // and on the previous user turn (idx === length - 3) for exact multi-turn cache reads.
         const isCacheBreakpoint =
-          withCacheControl &&
+          useCacheControl &&
           (idx === nonSystem.length - 1 ||
             (nonSystem.length >= 3 && idx === nonSystem.length - 3));
         if (idx === attachIdx && images.length > 0) {
@@ -626,19 +1030,27 @@ export async function invokeExtraModel(
         max_tokens: params.maxTokens ?? 4096,
         messages: anthropicMessages,
       };
+      if (stream) {
+        payload.stream = true;
+      }
       if (systemParts.length > 0) {
         const joinedSystem = systemParts.join('\n\n');
-        payload.system = withCacheControl
+        payload.system = useCacheControl
           ? [{ type: 'text', text: joinedSystem, cache_control: { type: 'ephemeral' } }]
           : joinedSystem;
       }
 
       const effort = params.reasoningEffort;
       if (effort && effort !== 'auto' && effort !== 'none') {
-        const budget = REASONING_BUDGET_TOKENS[effort];
-        payload.thinking = { type: 'enabled', budget_tokens: budget };
-        if ((payload.max_tokens as number) <= budget) {
-          payload.max_tokens = budget + 2048;
+        if (useAdaptiveThinking) {
+          payload.thinking = { type: 'adaptive' };
+          payload.output_config = { effort: effort === 'xhigh' ? 'max' : effort };
+        } else {
+          const budget = REASONING_BUDGET_TOKENS[effort];
+          payload.thinking = { type: 'enabled', budget_tokens: budget };
+          if ((payload.max_tokens as number) <= budget) {
+            payload.max_tokens = budget + 2048;
+          }
         }
         // Anthropic extended thinking requires temperature to be omitted or 1.
       } else if (typeof params.temperature === 'number') {
@@ -647,78 +1059,183 @@ export async function invokeExtraModel(
       return payload;
     };
 
-    let body = buildAnthropicPayload(useCacheControl);
-    let res = await fetchJsonWithTimeout(
-      endpoint,
-      { method: 'POST', headers, body: JSON.stringify(body) },
-      DEFAULT_CALL_TIMEOUT_MS,
-      apiKey,
-    );
-    if (
-      !res.ok &&
-      useCacheControl &&
-      (res.status === 400 || res.status === 422) &&
-      /cache_control/i.test(res.rawText)
-    ) {
-      unsupportedAnthropicCacheControlTargets.add(targetKey);
-      body = buildAnthropicPayload(false);
-      res = await fetchJsonWithTimeout(
-        endpoint,
-        { method: 'POST', headers, body: JSON.stringify(body) },
-        DEFAULT_CALL_TIMEOUT_MS,
-        apiKey,
-      );
-    }
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+    const handleAnthropicCompatFallback = (status: number, rawText: string): boolean => {
+      if (status !== 400 && status !== 422) return false;
+      let changed = false;
+      if (useCacheControl && /cache_control/i.test(rawText)) {
+        unsupportedAnthropicCacheControlTargets.add(targetKey);
+        useCacheControl = false;
+        changed = true;
+      }
+      if (
+        !useAdaptiveThinking &&
+        params.reasoningEffort &&
+        params.reasoningEffort !== 'auto' &&
+        params.reasoningEffort !== 'none' &&
+        /adaptive thinking|output_config\.effort|thinking\.type/i.test(rawText)
+      ) {
+        adaptiveAnthropicThinkingTargets.add(targetKey);
+        useAdaptiveThinking = true;
+        changed = true;
+      }
+      return changed;
+    };
 
-    const parsed = res.data as {
-      content?: Array<{ type?: string; text?: string; thinking?: string }>;
-      stop_reason?: string;
-      usage?: {
-        input_tokens?: number;
-        output_tokens?: number;
-        cache_read_input_tokens?: number;
-        cache_creation_input_tokens?: number;
+    const parseAnthropicJsonResult = (data: unknown): InvokeModelResult => {
+      const parsed = data as {
+        error?: { message?: string };
+        content?: Array<{ type?: string; text?: string; thinking?: string }>;
+        stop_reason?: string;
+        usage?: AnthropicRawUsage;
+      };
+      if (parsed?.error?.message) {
+        throw new Error(redactErrorText(parsed.error.message, apiKey));
+      }
+      const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
+      const text = blocks
+        .filter((b) => b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('\n');
+      const thinking = blocks
+        .filter((b) => b.type === 'thinking' && typeof b.thinking === 'string')
+        .map((b) => b.thinking)
+        .join('\n');
+
+      return {
+        text,
+        reasoning: thinking.trim() ? thinking : undefined,
+        finishReason: parsed?.stop_reason,
+        streamed: false,
+        usage: buildAnthropicUsage(parsed?.usage),
+        latencyMs: Date.now() - startedAt,
       };
     };
 
-    const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
-    const text = blocks
-      .filter((b) => b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('\n');
-    const thinking = blocks
-      .filter((b) => b.type === 'thinking' && typeof b.thinking === 'string')
-      .map((b) => b.thinking)
-      .join('\n');
+    if (!stream) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const res = await fetchJsonWithTimeout(
+          endpoint,
+          { method: 'POST', headers, body: JSON.stringify(buildAnthropicPayload()) },
+          callTimeoutMs,
+          apiKey,
+        );
+        if (res.ok) return parseAnthropicJsonResult(res.data);
+        if (!handleAnthropicCompatFallback(res.status, res.rawText)) {
+          throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+        }
+      }
+      throw new Error('Failed invoking Anthropic endpoint after compatibility retries.');
+    }
 
-    const cachedTokens = parsed?.usage?.cache_read_input_tokens;
-    const cacheCreationTokens = parsed?.usage?.cache_creation_input_tokens;
-    const promptTokens = parsed?.usage
-      ? (parsed.usage.input_tokens ?? 0) + (cachedTokens ?? 0) + (cacheCreationTokens ?? 0)
-      : undefined;
+    const executeAnthropicStream = () => {
+      const textParts: string[] = [];
+      const thinkingParts: string[] = [];
+      let stopReason: string | undefined;
+      let mergedUsage: AnthropicRawUsage | undefined;
 
-    return {
-      text,
-      reasoning: thinking.trim() ? thinking : undefined,
-      finishReason: parsed?.stop_reason,
-      usage: parsed?.usage
-        ? {
-            promptTokens,
-            completionTokens: parsed.usage.output_tokens,
-            totalTokens: (promptTokens ?? 0) + (parsed.usage.output_tokens ?? 0),
-            cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
-            cacheCreationTokens:
-              typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
+      const mergeUsage = (next?: AnthropicRawUsage) => {
+        if (!next) return;
+        mergedUsage = {
+          input_tokens: next.input_tokens ?? mergedUsage?.input_tokens,
+          output_tokens: next.output_tokens ?? mergedUsage?.output_tokens,
+          cache_read_input_tokens:
+            next.cache_read_input_tokens ?? mergedUsage?.cache_read_input_tokens,
+          cache_creation_input_tokens:
+            next.cache_creation_input_tokens ?? mergedUsage?.cache_creation_input_tokens,
+        };
+      };
+
+      const onEvent = (evt: SseEvent) => {
+        let payload: {
+          type?: string;
+          error?: { message?: string };
+          message?: { usage?: AnthropicRawUsage; stop_reason?: string };
+          content_block?: { type?: string; text?: string; thinking?: string };
+          delta?: {
+            type?: string;
+            text?: string;
+            thinking?: string;
+            stop_reason?: string;
+          };
+          usage?: AnthropicRawUsage;
+        };
+        try {
+          payload = JSON.parse(evt.data);
+        } catch {
+          return;
+        }
+        const evType = payload.type || evt.event;
+        if (evType === 'error' || payload.error?.message) {
+          throw new Error(redactErrorText(payload.error?.message || evt.data, apiKey));
+        }
+        if (evType === 'message_start') {
+          mergeUsage(payload.message?.usage);
+          if (payload.message?.stop_reason) stopReason = payload.message.stop_reason;
+        } else if (evType === 'content_block_start' && payload.content_block) {
+          if (payload.content_block.type === 'text' && payload.content_block.text) {
+            textParts.push(payload.content_block.text);
+          } else if (payload.content_block.type === 'thinking' && payload.content_block.thinking) {
+            thinkingParts.push(payload.content_block.thinking);
           }
-        : undefined,
-      latencyMs: Date.now() - startedAt,
+        } else if (evType === 'content_block_delta' && payload.delta) {
+          if (payload.delta.type === 'text_delta' && typeof payload.delta.text === 'string') {
+            textParts.push(payload.delta.text);
+          } else if (
+            payload.delta.type === 'thinking_delta' &&
+            typeof payload.delta.thinking === 'string'
+          ) {
+            thinkingParts.push(payload.delta.thinking);
+          }
+        } else if (evType === 'message_delta') {
+          if (payload.delta?.stop_reason) stopReason = payload.delta.stop_reason;
+          mergeUsage(payload.usage);
+        }
+      };
+
+      return {
+        run: () =>
+          fetchSseOrJsonWithTimeout(
+            endpoint,
+            { method: 'POST', headers, body: JSON.stringify(buildAnthropicPayload()) },
+            callTimeoutMs,
+            apiKey,
+            onEvent,
+          ),
+        finalize: (resData?: unknown): InvokeModelResult => {
+          if (resData !== undefined) return parseAnthropicJsonResult(resData);
+          const thinking = thinkingParts.join('');
+          return {
+            text: textParts.join(''),
+            reasoning: thinking.trim() ? thinking : undefined,
+            finishReason: stopReason,
+            streamed: true,
+            usage: buildAnthropicUsage(mergedUsage),
+            latencyMs: Date.now() - startedAt,
+          };
+        },
+      };
     };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const antAttempt = executeAnthropicStream();
+      const res = await antAttempt.run();
+      if (res.ok) {
+        return res.mode === 'json' ? antAttempt.finalize(res.data) : antAttempt.finalize();
+      }
+      if (!handleAnthropicCompatFallback(res.status, res.rawText)) {
+        throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+      }
+    }
+    throw new Error('Failed invoking Anthropic endpoint after compatibility retries.');
   }
 
   // Gemini native protocol
   const cleanModel = encodeURIComponent(modelId.replace(/^models\//, ''));
-  const endpoint = buildEndpointUrl(provider.baseUrl, 'gemini', `/models/${cleanModel}:generateContent`);
+  const endpoint = buildEndpointUrl(
+    provider.baseUrl,
+    'gemini',
+    stream ? `/models/${cleanModel}:streamGenerateContent?alt=sse` : `/models/${cleanModel}:generateContent`,
+  );
   const systemParts: string[] = [];
   if (params.systemPrompt?.trim()) systemParts.push(params.systemPrompt.trim());
 
@@ -769,52 +1286,80 @@ export async function invokeExtraModel(
   }
   if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
 
-  const res = await fetchJsonWithTimeout(
-    endpoint,
-    { method: 'POST', headers, body: JSON.stringify(body) },
-    DEFAULT_CALL_TIMEOUT_MS,
-    apiKey,
-  );
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+  const parseGeminiCandidates = (
+    items: GeminiCandidateResponse[],
+    wasStreamed: boolean,
+  ): InvokeModelResult => {
+    const textParts: string[] = [];
+    const thoughtParts: string[] = [];
+    let finishReason: string | undefined;
+    let lastMeta: GeminiCandidateResponse['usageMetadata'] | undefined;
 
-  const parsed = res.data as {
-    candidates?: Array<{
-      finishReason?: string;
-      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-    }>;
-    usageMetadata?: {
-      promptTokenCount?: number;
-      candidatesTokenCount?: number;
-      totalTokenCount?: number;
-      cachedContentTokenCount?: number;
+    for (const item of items) {
+      if (item?.error?.message) {
+        throw new Error(redactErrorText(item.error.message, apiKey));
+      }
+      const cand = item?.candidates?.[0];
+      if (cand?.finishReason) finishReason = cand.finishReason;
+      for (const p of cand?.content?.parts ?? []) {
+        if (typeof p.text !== 'string') continue;
+        if (p.thought) {
+          thoughtParts.push(p.text);
+        } else {
+          textParts.push(p.text);
+        }
+      }
+      if (item?.usageMetadata) lastMeta = item.usageMetadata;
+    }
+
+    const thoughts = thoughtParts.join('');
+    return {
+      text: textParts.join(''),
+      reasoning: thoughts.trim() ? thoughts : undefined,
+      finishReason,
+      streamed: wasStreamed,
+      usage: buildGeminiUsage(lastMeta),
+      latencyMs: Date.now() - startedAt,
     };
   };
 
-  const parts = parsed?.candidates?.[0]?.content?.parts ?? [];
-  const text = parts
-    .filter((p) => !p.thought && typeof p.text === 'string')
-    .map((p) => p.text)
-    .join('');
-  const thoughts = parts
-    .filter((p) => p.thought && typeof p.text === 'string')
-    .map((p) => p.text)
-    .join('\n');
+  if (!stream) {
+    const res = await fetchJsonWithTimeout(
+      endpoint,
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      callTimeoutMs,
+      apiKey,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+    return parseGeminiCandidates([res.data as GeminiCandidateResponse], false);
+  }
 
-  return {
-    text,
-    reasoning: thoughts.trim() ? thoughts : undefined,
-    finishReason: parsed?.candidates?.[0]?.finishReason,
-    usage: parsed?.usageMetadata
-      ? {
-          promptTokens: parsed.usageMetadata.promptTokenCount,
-          completionTokens: parsed.usageMetadata.candidatesTokenCount,
-          totalTokens: parsed.usageMetadata.totalTokenCount,
-          cachedTokens:
-            typeof parsed.usageMetadata.cachedContentTokenCount === 'number'
-              ? parsed.usageMetadata.cachedContentTokenCount
-              : undefined,
+  const sseItems: GeminiCandidateResponse[] = [];
+  const res = await fetchSseOrJsonWithTimeout(
+    endpoint,
+    { method: 'POST', headers, body: JSON.stringify(body) },
+    callTimeoutMs,
+    apiKey,
+    (evt) => {
+      try {
+        const parsed = JSON.parse(evt.data) as GeminiCandidateResponse;
+        if (parsed?.error?.message) {
+          throw new Error(redactErrorText(parsed.error.message, apiKey));
         }
-      : undefined,
-    latencyMs: Date.now() - startedAt,
-  };
+        sseItems.push(parsed);
+      } catch (err) {
+        if ((err as Error).message && !(err instanceof SyntaxError)) {
+          throw err;
+        }
+      }
+    },
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+  if (res.mode === 'json') {
+    const arr = Array.isArray(res.data)
+      ? (res.data as GeminiCandidateResponse[])
+      : [res.data as GeminiCandidateResponse];
+    return parseGeminiCandidates(arr, false);
+  }
+  return parseGeminiCandidates(sseItems, true);
 }

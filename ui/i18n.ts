@@ -10,6 +10,18 @@ export interface UiStrings {
   modeAutoTitle: string;
   modeManual: string;
   modeManualTitle: string;
+  streamLabel: string;
+  streamOn: string;
+  streamOnTitle: string;
+  streamOff: string;
+  streamOffTitle: string;
+  timeoutLabel: string;
+  timeoutUnit: string;
+  timeoutTitle: string;
+  toastStreamOn: string;
+  toastStreamOff: string;
+  toastTimeoutSaved: (sec: number) => string;
+  toastCallSettingsFail: (msg: string) => string;
   refresh: string;
   refreshTitle: string;
   newProvider: string;
@@ -144,6 +156,18 @@ const ZH: UiStrings = {
   modeAutoTitle: '大型任务与 /swarm 主动派发子代理，auto 档位按难度自适应',
   modeManual: '仅手动',
   modeManualTitle: '仅当你明确点名时才调用第三方 API',
+  streamLabel: '响应',
+  streamOn: '流式',
+  streamOnTitle: '默认开启：SSE 流式向第三方拉取响应并内部无损拼接，防止长推理/大输出超时断连',
+  streamOff: '非流式',
+  streamOffTitle: '关闭流式：以单次完整 JSON 等待响应（适合不支持 SSE 的特殊代理）',
+  timeoutLabel: '超时',
+  timeoutUnit: '秒',
+  timeoutTitle: '单次调用第三方模型的最大超时等待时间（5–3600 秒）',
+  toastStreamOn: '已切至「流式响应」（默认）：防止长文本与深度推理断连超时',
+  toastStreamOff: '已切至「非流式（同步）响应」',
+  toastTimeoutSaved: (sec) => `最大超时等待时间已设为 ${sec} 秒`,
+  toastCallSettingsFail: (m) => `保存响应/超时配置失败：${m}`,
   refresh: '刷新',
   refreshTitle: '重新加载本地配置',
   newProvider: '+ 新增渠道',
@@ -303,6 +327,18 @@ const EN: UiStrings = {
   modeAutoTitle: 'Auto-collaborate on complex tasks & /swarm; adaptive reasoning effort on auto tier',
   modeManual: 'Manual',
   modeManualTitle: 'Invoke third-party models only when explicitly requested',
+  streamLabel: 'Mode',
+  streamOn: 'Stream',
+  streamOnTitle: 'Default: upstream SSE streaming assembled internally to avoid 504/idle timeouts on long reasoning',
+  streamOff: 'Sync',
+  streamOffTitle: 'Non-streaming single JSON response (useful for strict proxies without SSE support)',
+  timeoutLabel: 'Timeout',
+  timeoutUnit: 's',
+  timeoutTitle: 'Maximum wait timeout per third-party model request (5–3600 seconds)',
+  toastStreamOn: 'Switched to Stream (default): upstream SSE avoids long-response timeouts',
+  toastStreamOff: 'Switched to Sync (non-streaming) mode',
+  toastTimeoutSaved: (sec) => `Max request timeout set to ${sec}s`,
+  toastCallSettingsFail: (m) => `Failed to save transport/timeout setting: ${m}`,
   refresh: 'Refresh',
   refreshTitle: 'Reload local configuration',
   newProvider: '+ Add Provider',

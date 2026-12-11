@@ -24,8 +24,20 @@
               <button id="btn-mode-manual" type="button" class="seg-btn">仅手动</button>
             </div>
           </div>
+          <div class="policy-switch">
+            <span id="stream-label" class="policy-label">响应</span>
+            <div class="segmented" role="group" aria-label="Streaming Mode">
+              <button id="btn-stream-on" type="button" class="seg-btn active">流式</button>
+              <button id="btn-stream-off" type="button" class="seg-btn">非流式</button>
+            </div>
+          </div>
+          <label class="timeout-control" for="input-timeout-sec" title="最大超时等待时间（秒）">
+            <span id="timeout-label" class="policy-label">超时</span>
+            <input id="input-timeout-sec" type="number" min="5" max="3600" step="5" value="180" class="timeout-input" />
+            <span id="timeout-unit" class="timeout-unit">秒</span>
+          </label>
           <button id="btn-update-panel" type="button" class="btn btn-secondary btn-sm update-trigger" title="检查更新 / Check updates">
-            <span id="update-trigger-text">v0.5.0</span>
+            <span id="update-trigger-text">v0.6.0</span>
             <span id="update-red-dot" class="update-red-dot hidden" aria-hidden="true"></span>
           </button>
           <button id="btn-lang-toggle" type="button" class="btn btn-secondary btn-sm" title="Switch language / 切换中英文">EN</button>

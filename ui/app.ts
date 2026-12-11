@@ -19,6 +19,8 @@ interface AppStateResponse {
   configPath: string;
   dispatchMode: DispatchMode;
   language: UiLanguage;
+  stream: boolean;
+  requestTimeoutSeconds: number;
   update?: AppUpdateView;
   providers: AppProviderView[];
 }
@@ -102,11 +104,13 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.5.0' }, {});
+const app = new App({ name: 'Extra Model', version: '0.6.0' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';
 let languagePref: UiLanguage = 'auto';
+let streamEnabled = true;
+let requestTimeoutSeconds = 180;
 let updateState: AppUpdateView | null = null;
 let updatePanelOpen = false;
 let dismissedUpdateBannerVersion: string | null = null;
@@ -268,6 +272,11 @@ async function refreshState(preferredId?: string): Promise<void> {
       providers = state.providers ?? [];
       dispatchMode = state.dispatchMode ?? 'auto';
       languagePref = state.language ?? 'auto';
+      streamEnabled = typeof state.stream === 'boolean' ? state.stream : true;
+      requestTimeoutSeconds =
+        typeof state.requestTimeoutSeconds === 'number' && Number.isFinite(state.requestTimeoutSeconds)
+          ? state.requestTimeoutSeconds
+          : 180;
       updateState = state.update ?? null;
       configPath = state.configPath ?? '';
       if (preferredId) {
@@ -300,6 +309,13 @@ function renderSummary(): void {
   const policyLabelEl = document.getElementById('policy-label');
   const autoBtn = document.getElementById('btn-mode-auto');
   const manualBtn = document.getElementById('btn-mode-manual');
+  const streamLabelEl = document.getElementById('stream-label');
+  const streamOnBtn = document.getElementById('btn-stream-on');
+  const streamOffBtn = document.getElementById('btn-stream-off');
+  const timeoutLabelEl = document.getElementById('timeout-label');
+  const timeoutUnitEl = document.getElementById('timeout-unit');
+  const timeoutInput = document.getElementById('input-timeout-sec') as HTMLInputElement | null;
+  const timeoutWrap = timeoutInput?.closest('.timeout-control') as HTMLElement | null;
   const langBtn = document.getElementById('btn-lang-toggle');
   const refreshBtn = document.getElementById('btn-refresh');
   const newBtn = document.getElementById('btn-new-provider');
@@ -317,12 +333,29 @@ function renderSummary(): void {
     manualBtn.title = s.modeManualTitle;
     manualBtn.className = `seg-btn ${dispatchMode === 'manual' ? 'active' : ''}`;
   }
+  if (streamLabelEl) streamLabelEl.textContent = s.streamLabel;
+  if (streamOnBtn) {
+    streamOnBtn.textContent = s.streamOn;
+    streamOnBtn.title = s.streamOnTitle;
+    streamOnBtn.className = `seg-btn ${streamEnabled ? 'active' : ''}`;
+  }
+  if (streamOffBtn) {
+    streamOffBtn.textContent = s.streamOff;
+    streamOffBtn.title = s.streamOffTitle;
+    streamOffBtn.className = `seg-btn ${!streamEnabled ? 'active' : ''}`;
+  }
+  if (timeoutLabelEl) timeoutLabelEl.textContent = s.timeoutLabel;
+  if (timeoutUnitEl) timeoutUnitEl.textContent = s.timeoutUnit;
+  if (timeoutWrap) timeoutWrap.title = s.timeoutTitle;
+  if (timeoutInput && document.activeElement !== timeoutInput) {
+    timeoutInput.value = String(requestTimeoutSeconds);
+  }
   if (langBtn) langBtn.textContent = lang === 'en' ? '中文' : 'EN';
   const updateTriggerBtn = document.getElementById('btn-update-panel');
   const updateTriggerText = document.getElementById('update-trigger-text');
   const updateRedDot = document.getElementById('update-red-dot');
   if (updateTriggerBtn && updateTriggerText && updateRedDot) {
-    const curVer = updateState?.currentVersion ?? '0.5.0';
+    const curVer = updateState?.currentVersion ?? '0.6.0';
     const hasUpdate = Boolean(updateState?.hasUpdate);
     updateTriggerText.textContent = hasUpdate && updateState?.latestVersion ? `v${curVer} → v${updateState.latestVersion}` : `v${curVer}`;
     updateTriggerBtn.title = s.updateBtnTitle(curVer, hasUpdate);
@@ -1493,6 +1526,64 @@ async function boot(): Promise<void> {
 
   document.getElementById('btn-mode-auto')?.addEventListener('click', () => void setMode('auto'));
   document.getElementById('btn-mode-manual')?.addEventListener('click', () => void setMode('manual'));
+
+  const setStream = async (nextStream: boolean) => {
+    if (streamEnabled === nextStream) return;
+    const prev = streamEnabled;
+    streamEnabled = nextStream;
+    renderSummary();
+    try {
+      const res = await callAppTool<{ stream: boolean; requestTimeoutSeconds: number }>(
+        'app_set_call_settings',
+        { stream: nextStream },
+      );
+      streamEnabled = res.stream;
+      requestTimeoutSeconds = res.requestTimeoutSeconds;
+      renderSummary();
+      showToast(nextStream ? t().toastStreamOn : t().toastStreamOff, 'success');
+    } catch (err) {
+      streamEnabled = prev;
+      renderSummary();
+      showToast(t().toastCallSettingsFail((err as Error).message), 'error');
+    }
+  };
+
+  document.getElementById('btn-stream-on')?.addEventListener('click', () => void setStream(true));
+  document.getElementById('btn-stream-off')?.addEventListener('click', () => void setStream(false));
+
+  const commitTimeoutInput = async () => {
+    const input = document.getElementById('input-timeout-sec') as HTMLInputElement | null;
+    if (!input) return;
+    const parsed = Number(input.value);
+    const clamped = Number.isFinite(parsed) ? Math.max(5, Math.min(3600, Math.round(parsed))) : 180;
+    input.value = String(clamped);
+    if (clamped === requestTimeoutSeconds) return;
+    const prev = requestTimeoutSeconds;
+    requestTimeoutSeconds = clamped;
+    try {
+      const res = await callAppTool<{ stream: boolean; requestTimeoutSeconds: number }>(
+        'app_set_call_settings',
+        { requestTimeoutSeconds: clamped },
+      );
+      streamEnabled = res.stream;
+      requestTimeoutSeconds = res.requestTimeoutSeconds;
+      input.value = String(res.requestTimeoutSeconds);
+      showToast(t().toastTimeoutSaved(res.requestTimeoutSeconds), 'success');
+    } catch (err) {
+      requestTimeoutSeconds = prev;
+      input.value = String(prev);
+      showToast(t().toastCallSettingsFail((err as Error).message), 'error');
+    }
+  };
+
+  const timeoutInputEl = document.getElementById('input-timeout-sec') as HTMLInputElement | null;
+  timeoutInputEl?.addEventListener('change', () => void commitTimeoutInput());
+  timeoutInputEl?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      timeoutInputEl.blur();
+    }
+  });
 
   document.getElementById('btn-lang-toggle')?.addEventListener('click', async () => {
     const nextLang: ResolvedLang = resolveLang() === 'en' ? 'zh' : 'en';

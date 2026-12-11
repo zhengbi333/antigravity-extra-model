@@ -31,6 +31,8 @@ Google Antigravity 默认不支持直接填入你自己的第三方大模型 URL
   - **仅手动（Manual）**：仅在你明确点名时才调用第三方 API，随时控费。
 - **多轮会话记忆与全协议 Prompt Caching 加速**  
   `call_extra_model` 支持内存级 `sessionId` 多轮会话复用与零拷贝 `filePaths` 直传，多轮追问时自动保持前缀完全一致以命中上游提示词缓存；支持 OpenAI `prompt_cache_key`（不兼容老中转站时自动降级重试）、Anthropic 原生 `cache_control: { type: "ephemeral" }` 断点注入与 Gemini 隐式缓存统计，并在返回头直接回显 `cached` / `cache_write` Token 数。
+- **默认流式响应（流式/非流式一键切换）& 可配最大超时等待**  
+  全协议（OpenAI 兼容 / Anthropic / Gemini）**默认启用 SSE 流式响应**并由本地 MCP 无损拼接，大幅降低深度推理/长输出时中转站 504 断连概率；顶栏提供一键 **`流式 | 非流式`** 切换按钮（兼容仅支持非流式或特殊代理时自动回退）以及可配置的 **最大超时等待时间**（`5`–`3600` 秒，默认 `180` 秒）。
 - **内置 Release 自检更新（可随时关闭）**  
   打开面板时默认每 12 小时纯只读查询一次 GitHub 公开 Release（0 后台常驻、绝不上传任何本地配置或密钥，可在面板内一键关闭）。发现新版本时自动亮红点，展示本次 Release 更新内容，并提供**一键复制给 Antigravity Agent 的升级指令**与随时可用的**一键自检**按钮。
 

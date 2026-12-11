@@ -116,6 +116,36 @@ body {
   color: var(--em-text-muted);
 }
 
+.timeout-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.timeout-input {
+  width: 58px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  border: 1px solid var(--em-border);
+  background: var(--em-surface-subtle);
+  color: var(--em-text);
+  font-size: 11.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.timeout-input:focus {
+  outline: none;
+  border-color: var(--em-accent);
+  background: var(--em-surface);
+}
+
+.timeout-unit {
+  font-size: 11px;
+  color: var(--em-text-muted);
+}
+
 /* Toast */
 .toast {
   position: fixed;

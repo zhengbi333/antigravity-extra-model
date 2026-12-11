@@ -1,6 +1,6 @@
 import type { AppUpdateView, UpdateCheckState } from './types.js';
 
-export const PLUGIN_VERSION = '0.5.0';
+export const PLUGIN_VERSION = '0.6.0';
 export const DEFAULT_UPDATE_INTERVAL_HOURS = 12;
 export const GITHUB_REPO_SLUG = 'zhengbi333/antigravity-extra-model';
 export const DEFAULT_RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_REPO_SLUG}/releases/latest`;

@@ -20,8 +20,22 @@ import {
   ALL_MODALITIES,
   ALL_REASONING_EFFORTS,
   ALL_UI_LANGUAGES,
+  DEFAULT_CALL_TIMEOUT_SECONDS,
+  MAX_CALL_TIMEOUT_SECONDS,
+  MIN_CALL_TIMEOUT_SECONDS,
 } from './types.js';
 import { createDefaultUpdateState, DEFAULT_UPDATE_INTERVAL_HOURS } from './updater.js';
+
+/**
+ * Clamps and normalizes request max timeout seconds into a safe integer range.
+ */
+export function normalizeTimeoutSeconds(raw?: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_CALL_TIMEOUT_SECONDS;
+  }
+  const rounded = Math.round(raw);
+  return Math.max(MIN_CALL_TIMEOUT_SECONDS, Math.min(MAX_CALL_TIMEOUT_SECONDS, rounded));
+}
 
 const VALID_PROTOCOLS = new Set<ProtocolType>(['openai', 'anthropic', 'gemini']);
 const VALID_MODALITIES = new Set<ModalityType>(ALL_MODALITIES);
@@ -272,8 +286,18 @@ export class ProviderStore {
         typeof parsed.language === 'string' && VALID_LANGUAGES.has(parsed.language as UiLanguage)
           ? (parsed.language as UiLanguage)
           : 'auto';
+      const stream = typeof parsed.stream === 'boolean' ? parsed.stream : true;
+      const requestTimeoutSeconds = normalizeTimeoutSeconds(parsed.requestTimeoutSeconds);
       const update = normalizeUpdateState(parsed.update);
-      return { version: 1, dispatchMode, language, update, providers };
+      return {
+        version: 1,
+        dispatchMode,
+        language,
+        stream,
+        requestTimeoutSeconds,
+        update,
+        providers,
+      };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
@@ -281,6 +305,8 @@ export class ProviderStore {
           version: 1,
           dispatchMode: 'auto',
           language: 'auto',
+          stream: true,
+          requestTimeoutSeconds: DEFAULT_CALL_TIMEOUT_SECONDS,
           update: createDefaultUpdateState(),
           providers: [],
         };

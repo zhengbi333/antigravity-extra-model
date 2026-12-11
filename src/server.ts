@@ -9,6 +9,7 @@ import {
   ProviderStore,
   findProvider,
   inferModalitiesFromModelId,
+  normalizeTimeoutSeconds,
   resolveDefaultDataDir,
 } from './store.js';
 import {
@@ -30,6 +31,8 @@ import {
   ALL_MODALITIES,
   ALL_REASONING_EFFORTS,
   ALL_UI_LANGUAGES,
+  MAX_CALL_TIMEOUT_SECONDS,
+  MIN_CALL_TIMEOUT_SECONDS,
   type ChatMessage,
   type DispatchMode,
   type ModalityType,
@@ -289,10 +292,15 @@ async function main(): Promise<void> {
           content: [
             {
               type: 'text',
-              text: `Dispatch policy: ${data.dispatchMode}\n当前没有匹配且已启用的额外模型。可以调用 open_extra_model_manager 打开「额外模型」面板进行配置和启用。`,
+              text: `Dispatch policy: ${data.dispatchMode} | Transport: ${data.stream ? 'stream' : 'sync'} | Max timeout: ${data.requestTimeoutSeconds}s\n当前没有匹配且已启用的额外模型。可以调用 open_extra_model_manager 打开「额外模型」面板进行配置和启用。`,
             },
           ],
-          structuredContent: { dispatchMode: data.dispatchMode, providers: [] },
+          structuredContent: {
+            dispatchMode: data.dispatchMode,
+            stream: data.stream,
+            requestTimeoutSeconds: data.requestTimeoutSeconds,
+            providers: [],
+          },
         };
       }
 
@@ -300,7 +308,9 @@ async function main(): Promise<void> {
         data.dispatchMode === 'auto'
           ? 'auto (智能协同：允许大型任务与 /swarm 主动调度，auto 档位按难度自适应)'
           : 'manual (仅手动：仅在用户明确指定时调用)';
-      const lines: string[] = [`Dispatch policy: ${policyLabel}`];
+      const lines: string[] = [
+        `Dispatch policy: ${policyLabel} | Transport: ${data.stream ? 'stream' : 'sync'} | Max timeout: ${data.requestTimeoutSeconds}s`,
+      ];
       for (const p of providers) {
         lines.push(`Provider "${p.name}" (id: ${p.id}, protocol: ${p.protocol}, url: ${p.baseUrl}):`);
         for (const m of p.models) {
@@ -326,7 +336,12 @@ async function main(): Promise<void> {
 
       return {
         content: [{ type: 'text', text: lines.join('\n') }],
-        structuredContent: { dispatchMode: data.dispatchMode, providers },
+        structuredContent: {
+          dispatchMode: data.dispatchMode,
+          stream: data.stream,
+          requestTimeoutSeconds: data.requestTimeoutSeconds,
+          providers,
+        },
       };
     },
   );
@@ -387,6 +402,17 @@ async function main(): Promise<void> {
         reasoningEffort: REASONING_ENUM.optional().describe(
           'Optional reasoning tier override (auto, none, low, medium, high, xhigh). Defaults to the model setting configured by the user.',
         ),
+        stream: z
+          .boolean()
+          .optional()
+          .describe('Optional override for upstream SSE streaming (defaults to user UI setting, true by default).'),
+        timeoutSeconds: z
+          .number()
+          .int()
+          .min(MIN_CALL_TIMEOUT_SECONDS)
+          .max(MAX_CALL_TIMEOUT_SECONDS)
+          .optional()
+          .describe(`Optional max wait timeout override in seconds (${MIN_CALL_TIMEOUT_SECONDS}-${MAX_CALL_TIMEOUT_SECONDS}). Defaults to user UI setting.`),
       },
     },
     async (args) => {
@@ -508,6 +534,12 @@ async function main(): Promise<void> {
           cleanSessionId ? `session:${cleanSessionId}` : `sys:${callSystemPrompt ?? 'default'}`,
         );
 
+      const effectiveStream = typeof args.stream === 'boolean' ? args.stream : data.stream;
+      const effectiveTimeoutSeconds =
+        typeof args.timeoutSeconds === 'number'
+          ? normalizeTimeoutSeconds(args.timeoutSeconds)
+          : data.requestTimeoutSeconds;
+
       try {
         const result = await invokeExtraModel(provider, modelCfg.id, {
           prompt: callPrompt,
@@ -518,6 +550,8 @@ async function main(): Promise<void> {
           maxTokens: args.maxTokens,
           reasoningEffort: effectiveReasoning,
           cacheKey: effectiveCacheKey,
+          stream: effectiveStream,
+          timeoutSeconds: effectiveTimeoutSeconds,
         });
 
         let sessionTurn: number | undefined;
@@ -550,6 +584,7 @@ async function main(): Promise<void> {
         ) {
           cacheBits.push(`cache_write: ${result.usage.cacheCreationTokens}`);
         }
+        const transportMode = result.streamed ? 'stream' : 'sync';
         const tokenSegment = result.usage?.totalTokens
           ? ` · ${result.usage.totalTokens} tokens${cacheBits.length > 0 ? ` (${cacheBits.join(', ')})` : ''}`
           : cacheBits.length > 0
@@ -563,7 +598,7 @@ async function main(): Promise<void> {
           cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
 
         const parts: string[] = [
-          `[${provider.name} / ${modelCfg.id} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${sessionSegment}]`,
+          `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${sessionSegment}]`,
         ];
         if (result.reasoning) {
           parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);
@@ -597,11 +632,49 @@ async function main(): Promise<void> {
         configPath: store.filePath,
         dispatchMode: data.dispatchMode,
         language: data.language,
+        stream: data.stream,
+        requestTimeoutSeconds: data.requestTimeoutSeconds,
         update: toAppUpdateView(data.update),
         modalities: ALL_MODALITIES,
         reasoningEfforts: ALL_REASONING_EFFORTS,
         providers: store.toAppViews(data.providers),
       });
+    },
+  );
+
+  server.registerTool(
+    'app_set_call_settings',
+    {
+      title: 'Set Call Transport & Timeout Settings',
+      description:
+        'App-only tool to switch between SSE streaming (default) and non-streaming sync responses, and configure max wait timeout in seconds.',
+      inputSchema: {
+        stream: z.boolean().optional(),
+        requestTimeoutSeconds: z
+          .number()
+          .min(MIN_CALL_TIMEOUT_SECONDS)
+          .max(MAX_CALL_TIMEOUT_SECONDS)
+          .optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const updated = await store.mutate((current) => {
+        const nextStream = typeof args.stream === 'boolean' ? args.stream : current.stream;
+        const nextTimeout =
+          typeof args.requestTimeoutSeconds === 'number'
+            ? normalizeTimeoutSeconds(args.requestTimeoutSeconds)
+            : current.requestTimeoutSeconds;
+        return {
+          data: {
+            ...current,
+            stream: nextStream,
+            requestTimeoutSeconds: nextTimeout,
+          },
+          result: { stream: nextStream, requestTimeoutSeconds: nextTimeout },
+        };
+      });
+      return jsonContent(updated);
     },
   );
 

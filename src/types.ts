@@ -91,10 +91,16 @@ export interface AppUpdateView extends UpdateCheckState {
   agentUpdateCommandEn: string;
 }
 
+export const DEFAULT_CALL_TIMEOUT_SECONDS = 180;
+export const MIN_CALL_TIMEOUT_SECONDS = 5;
+export const MAX_CALL_TIMEOUT_SECONDS = 3600;
+
 export interface StoreData {
   version: 1;
   dispatchMode: DispatchMode;
   language: UiLanguage;
+  stream: boolean;
+  requestTimeoutSeconds: number;
   update: UpdateCheckState;
   providers: ProviderConfig[];
 }
@@ -151,12 +157,15 @@ export interface CallExtraModelParams {
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
   cacheKey?: string;
+  stream?: boolean;
+  timeoutSeconds?: number;
 }
 
 export interface InvokeModelResult {
   text: string;
   reasoning?: string;
   finishReason?: string;
+  streamed?: boolean;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
