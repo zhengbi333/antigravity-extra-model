@@ -73,19 +73,36 @@ export function sanitizeUrlForModel(rawUrl: string): string {
 }
 
 /**
+ * Returns true when a model ID matches known dedicated image-generation model families.
+ */
+export function isDedicatedImageGenModelId(modelId: string): boolean {
+  const id = modelId.toLowerCase();
+  return (
+    id.includes('gpt-image') ||
+    id.includes('dall-e') ||
+    id.includes('imagen') ||
+    id.includes('flux') ||
+    id.includes('midjourney') ||
+    id.includes('stable-diffusion') ||
+    id.includes('seedream') ||
+    id.includes('ideogram') ||
+    id.includes('recraft') ||
+    id.includes('kolors') ||
+    id.includes('wanx') ||
+    id.includes('qwen-image') ||
+    id.includes('nano-banana') ||
+    /(^|[-_])sd(xl|3|1\.5)?([-_.]|$)/.test(id)
+  );
+}
+
+/**
  * Heuristically infers likely model modalities from a model ID during auto-discovery.
  */
 export function inferModalitiesFromModelId(modelId: string): ModalityType[] {
   const id = modelId.toLowerCase();
   const modalities = new Set<ModalityType>();
 
-  if (
-    id.includes('dall-e') ||
-    id.includes('imagen') ||
-    id.includes('flux') ||
-    id.includes('midjourney') ||
-    id.includes('stable-diffusion')
-  ) {
+  if (isDedicatedImageGenModelId(id)) {
     modalities.add('image_gen');
     return Array.from(modalities);
   }

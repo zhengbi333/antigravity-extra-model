@@ -23,8 +23,8 @@ Google Antigravity 默认不支持直接填入你自己的第三方大模型 URL
   纯 Stdio MCP 服务由 Antigravity Language Server 托管生命周期，监听 `stdin` 关闭与退出信号自动退出，无后台常驻 HTTP 守护进程。
 - **本地密钥严格隔离 & 绝不上传任何信息**  
   插件**没有任何遥测、统计埋点或第三方上传代码**。API Key 仅保存在本机 `${PLUGIN_DATA}/providers.json`（或环境变量），增删改、测试连通性与拉取远端模型列表全部走 `visibility: ["app"]` 专用通道，**真实 Key 永远不会进入大模型对话上下文**。
-- **自动拉取模型、多模态管控与 6 档推理强度**  
-  支持一键拉取远端 `/models` 与手动添加模型、逐个开关启停、标注模态能力（`文本`、`视觉`、`推理`、`工具`、`长文本`、`生图`），并为推理模型提供 6 档思考强度（`智能/默认`、`关`、`低`、`中`、`高`、`超高`），自动透传 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens` 与 Gemini `thinkingConfig.thinkingBudget`。
+- **自动拉取模型、生图/改图支持、多模态管控与 6 档推理强度**  
+  支持一键拉取远端 `/models` 与手动添加模型、逐个开关启停、标注模态能力（`文本`、`视觉`、`推理`、`工具`、`长文本`、`生图`），并为推理模型提供 6 档思考强度（`智能/默认`、`关`、`低`、`中`、`高`、`超高`）。识别到 `生图 (image_gen)` 模型（`gpt-image-*`、`dall-e-*`、`flux` 等）时自动路由到 `/images/generations` / `/images/edits` 并把图片落盘保存，避免巨量 Base64 塞爆对话上下文。
 - **轻外壳零拷贝子代理协同与 `/swarm` 原生集成**  
   内置常驻协同规则（`rules/AGENTS.md`）与轻量专用子代理（`agents/extra-model-worker.md`，使用 `flash` 壳配合零拷贝 `filePaths` 直传本地源码，不浪费 Antigravity 输出 Token 抄写代码，核心思考全部交给你的第三方模型），顶栏一键切换 **调度策略**：
   - **智能协同（Auto）**：遇到多文件架构设计、复杂重构、高风险审查、疑难排错及 `/swarm` 协调者桥接交叉评审时，自动调度已启用的第三方模型；模型档位设为 `智能/默认` 时按难度自适应选择 `low`/`medium`/`high`/`xhigh`。

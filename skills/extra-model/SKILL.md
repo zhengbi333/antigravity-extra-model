@@ -26,7 +26,8 @@ Never ask the user to paste raw API keys into the chat. Direct them to enter key
 1. **Inspect availability & policy first**: Call `list_extra_models` to read the current `Dispatch policy` (`auto` or `manual`), exact `provider` ID, `model` ID, `modalities`, and reasoning tier status (`auto (adaptive)` vs `(user-locked)`).
 2. **Respect policy, enablement & modalities**:
    - Only call models returned as enabled by `list_extra_models`.
-   - Do not pass `imagePaths` unless `vision` is enabled in the model's `modalities`.
+   - Do not pass `imagePaths` unless `vision` or `image_gen` is enabled in the model's `modalities`.
+   - For models with `image_gen` enabled (`gpt-image-*`, `dall-e-*`, `flux`, etc.), invoke `call_extra_model` with a `prompt` (and optional `imageSize`, `imageQuality`, `imageCount`, `outputDir`, or `imagePaths` for image editing). The server routes to `/images/generations` or `/images/edits` and returns the locally saved image path(s).
    - If `Dispatch policy` is `manual`, only call extra models on explicit user request.
    - If `Dispatch policy` is `auto`, delegate large/complex design, review, or debugging tasks via `extra-model-worker` (or heterogeneous `/swarm` workers during `/swarm` sessions).
 3. **Reasoning tier selection**:

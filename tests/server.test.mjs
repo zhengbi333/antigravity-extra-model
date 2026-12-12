@@ -44,7 +44,47 @@ async function startMockUpstream() {
       assert.equal(req.headers.authorization, 'Bearer test-openai-secret');
       res.end(
         JSON.stringify({
-          data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-reasoner' }],
+          data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-reasoner' }, { id: 'gpt-image-2.6' }],
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.startsWith('/v1/images/generations')) {
+      assert.equal(req.headers.authorization, 'Bearer test-openai-secret');
+      const payload = JSON.parse(bodyText);
+      const tinyPng = Buffer.from(
+        '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+        'hex',
+      );
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              b64_json: tinyPng.toString('base64'),
+              revised_prompt: `gen:${payload.model}:${payload.size ?? 'default'}:${payload.quality ?? 'default'}:${payload.prompt}`,
+            },
+          ],
+          usage: { input_tokens: 12, output_tokens: 100, total_tokens: 112 },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && url.startsWith('/v1/images/edits')) {
+      assert.equal(req.headers.authorization, 'Bearer test-openai-secret');
+      const tinyPng = Buffer.from(
+        '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+        'hex',
+      );
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              b64_json: tinyPng.toString('base64'),
+              revised_prompt: `edit-ok:${bodyText.includes('multipart') || bodyText.length > 0}`,
+            },
+          ],
         }),
       );
       return;
@@ -52,7 +92,37 @@ async function startMockUpstream() {
 
     if (req.method === 'POST' && url.startsWith('/v1/chat/completions')) {
       const payload = JSON.parse(bodyText);
-      const lastMsg = payload.messages.at(-1)?.content;
+      const rawLastContent = payload.messages.at(-1)?.content;
+      const lastMsg =
+        typeof rawLastContent === 'string'
+          ? rawLastContent
+          : Array.isArray(rawLastContent)
+            ? rawLastContent.map((p) => p?.text ?? '').join('')
+            : '';
+      if (payload.model === 'custom-image-reroute') {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                'model custom-image-reroute is an image model and cannot be used on chat endpoints. Please use /v1/images/generations',
+            },
+          }),
+        );
+        return;
+      }
+      if (
+        lastMsg === 'reject-openai-cache-control' &&
+        payload.messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b?.cache_control))
+      ) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: { message: 'Invalid field: cache_control is not supported on chat completions' },
+          }),
+        );
+        return;
+      }
       if (lastMsg === 'trigger-long-secret-error') {
         res.statusCode = 502;
         res.setHeader('Content-Type', 'text/plain');
@@ -92,12 +162,18 @@ async function startMockUpstream() {
         return;
       }
       const isMultiTurn = payload.messages.filter((m) => m.role !== 'system').length >= 3;
-      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:${lastMsg}`;
+      const hasOpenAICacheControl = payload.messages.some(
+        (m) => Array.isArray(m.content) && m.content.some((b) => b?.cache_control?.type === 'ephemeral'),
+      );
+      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:oaiCache=${hasOpenAICacheControl}:${lastMsg}`;
       const usageObj = {
         prompt_tokens: isMultiTurn ? 1500 : 10,
         completion_tokens: 5,
         total_tokens: isMultiTurn ? 1505 : 15,
-        prompt_tokens_details: { cached_tokens: isMultiTurn ? 1280 : 0 },
+        prompt_tokens_details: {
+          cached_tokens: isMultiTurn ? 1280 : 0,
+          cache_write_tokens: hasOpenAICacheControl && !isMultiTurn ? 512 : 0,
+        },
       };
 
       if (payload.stream) {
@@ -163,11 +239,16 @@ async function startMockUpstream() {
         );
         return;
       }
+      const stickyOk = Boolean(
+        payload.metadata?.user_id &&
+          /^user_[0-9a-f]{64}_account__session_[0-9a-f-]+$/.test(payload.metadata.user_id),
+      );
+      const betaOk = req.headers['anthropic-beta'] === 'prompt-caching-2024-07-31';
       const thinkingDesc =
         payload.thinking?.type === 'adaptive'
           ? `adaptive:${payload.output_config?.effort ?? 'unset'}`
           : String(payload.thinking?.budget_tokens ?? 'none');
-      const answerText = `anthropic-ok:${payload.model}:budget=${thinkingDesc}:max=${payload.max_tokens}:sysCache=${sysCached}:msgCache=${msgCached}:turns=${payload.messages.length}`;
+      const answerText = `anthropic-ok:${payload.model}:budget=${thinkingDesc}:max=${payload.max_tokens}:sysCache=${sysCached}:msgCache=${msgCached}:sticky=${stickyOk}:beta=${betaOk}:turns=${payload.messages.length}`;
       const usageObj = {
         input_tokens: 8,
         output_tokens: 4,
@@ -451,8 +532,12 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       arguments: { id: openaiId },
     });
     assert.equal(fetched.isError, undefined, JSON.stringify(fetched));
-    assert.equal(fetched.structuredContent.fetchedCount, 2);
-    assert.equal(fetched.structuredContent.added, 2);
+    assert.equal(fetched.structuredContent.fetchedCount, 3);
+    assert.equal(fetched.structuredContent.added, 3);
+    const fetchedImageModel = fetched.structuredContent.providers
+      .find((p) => p.id === openaiId)
+      .models.find((m) => m.id === 'gpt-image-2.6');
+    assert.deepEqual(fetchedImageModel.modalities, ['image_gen']);
 
     const emptyVisible = await client.callTool({ name: 'list_extra_models', arguments: {} });
     assert.equal(emptyVisible.structuredContent.providers.length, 0);
@@ -504,7 +589,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     });
     assert.equal(openaiRes.isError, undefined);
     assert.ok(openaiRes.content[0].text.includes('· stream ·'));
-    assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:hello'));
+    assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:oaiCache=false:hello'));
     assert.ok(openaiRes.content[0].text.includes('mock-thought'));
 
     // Switching UI global transport to sync (non-streaming) changes default mode cleanly
@@ -518,7 +603,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     });
     assert.equal(syncRes.isError, undefined);
     assert.ok(syncRes.content[0].text.includes('· sync ·'));
-    assert.ok(syncRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:sync-check'));
+    assert.ok(syncRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:oaiCache=false:sync-check'));
     await client.callTool({
       name: 'app_set_call_settings',
       arguments: { stream: true },
@@ -545,7 +630,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       },
     });
     assert.equal(sessTurn1.isError, undefined);
-    assert.ok(sessTurn1.content[0].text.includes('msgs=2:cacheKey=yes:turn-1-context'));
+    assert.ok(sessTurn1.content[0].text.includes('msgs=2:cacheKey=yes:oaiCache=false:turn-1-context'));
     assert.ok(sessTurn1.content[0].text.includes('session: review-alpha (turn 1)'));
 
     const sessTurn2 = await client.callTool({
@@ -558,7 +643,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       },
     });
     assert.equal(sessTurn2.isError, undefined);
-    assert.ok(sessTurn2.content[0].text.includes('msgs=4:cacheKey=yes:turn-2-followup'));
+    assert.ok(sessTurn2.content[0].text.includes('msgs=4:cacheKey=yes:oaiCache=false:turn-2-followup'));
     assert.ok(sessTurn2.content[0].text.includes('cached: 1280'));
     assert.ok(sessTurn2.content[0].text.includes('session: review-alpha (turn 2)'));
 
@@ -573,7 +658,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       },
     });
     assert.equal(sessReset.isError, undefined);
-    assert.ok(sessReset.content[0].text.includes('msgs=1:cacheKey=yes:fresh-turn'));
+    assert.ok(sessReset.content[0].text.includes('msgs=1:cacheKey=yes:oaiCache=false:fresh-turn'));
     assert.ok(sessReset.content[0].text.includes('session: review-alpha (turn 1)'));
 
     // Fallback: if upstream rejects prompt_cache_key with HTTP 400, retry cleanly without it
@@ -586,7 +671,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       },
     });
     assert.equal(fallbackRes.isError, undefined);
-    assert.ok(fallbackRes.content[0].text.includes('cacheKey=no:reject-cache-key'));
+    assert.ok(fallbackRes.content[0].text.includes('cacheKey=no:oaiCache=false:reject-cache-key'));
 
     const adaptiveOpenaiFallback = await client.callTool({
       name: 'call_extra_model',
@@ -636,7 +721,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     });
     assert.ok(
       antRes.content[0].text.includes(
-        'anthropic-ok:claude-sonnet:budget=8192:max=10240:sysCache=true:msgCache=true:turns=1',
+        'anthropic-ok:claude-sonnet:budget=8192:max=10240:sysCache=true:msgCache=true:sticky=true:beta=true:turns=1',
       ),
     );
     assert.ok(antRes.content[0].text.includes('cache_write: 1024'));
@@ -650,7 +735,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
         prompt: 'follow-up',
       },
     });
-    assert.ok(antRes2.content[0].text.includes('sysCache=true:msgCache=true:turns=3'));
+    assert.ok(antRes2.content[0].text.includes('sysCache=true:msgCache=true:sticky=true:beta=true:turns=3'));
     assert.ok(antRes2.content[0].text.includes('cached: 1024'));
     assert.ok(antRes2.content[0].text.includes('session: ant-cache (turn 2)'));
 
@@ -814,6 +899,110 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       name: 'app_set_call_settings',
       arguments: { requestTimeoutSeconds: 180 },
     });
+
+    // 11. Image generation (/v1/images/generations), editing (/v1/images/edits), and fallback reroute
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: openaiId,
+        model: {
+          id: 'gpt-image-2.6',
+          enabled: true,
+          modalities: ['text', 'tools', 'image_gen'],
+        },
+      },
+    });
+    const genImgOutDir = path.join(tmpDir, 'out-images');
+    const imgGenRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-image-2.6',
+        prompt: 'blue sphere icon',
+        imageSize: '1024x1024',
+        imageQuality: 'high',
+        outputDir: genImgOutDir,
+      },
+    });
+    assert.equal(imgGenRes.isError, undefined, JSON.stringify(imgGenRes));
+    assert.ok(imgGenRes.content[0].text.includes('· image ·'));
+    assert.ok(imgGenRes.content[0].text.includes('images: 1'));
+    assert.ok(imgGenRes.content[0].text.includes('gen:gpt-image-2.6:1024x1024:high:blue sphere icon'));
+    const generatedFiles = await fs.readdir(genImgOutDir);
+    assert.equal(generatedFiles.length, 1);
+
+    const imgEditRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-image-2.6',
+        prompt: 'make it golden',
+        imagePaths: [path.join(genImgOutDir, generatedFiles[0])],
+        outputDir: genImgOutDir,
+      },
+    });
+    assert.equal(imgEditRes.isError, undefined, JSON.stringify(imgEditRes));
+    assert.ok(imgEditRes.content[0].text.includes('edit-ok:true'));
+
+    // Fallback: custom model ID tagged [text, image_gen] reroutes from /chat/completions -> /images/generations
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: openaiId,
+        model: {
+          id: 'custom-image-reroute',
+          enabled: true,
+          modalities: ['text', 'image_gen'],
+        },
+      },
+    });
+    const rerouteImgRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'custom-image-reroute',
+        prompt: 'paint sunset',
+        outputDir: genImgOutDir,
+      },
+    });
+    assert.equal(rerouteImgRes.isError, undefined, JSON.stringify(rerouteImgRes));
+    assert.ok(rerouteImgRes.content[0].text.includes('gen:custom-image-reroute:default:default:paint sunset'));
+
+    // 12. Claude model via OpenAI protocol injects cache_control & falls back cleanly if rejected
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: openaiId,
+        model: {
+          id: 'claude-opus-5-5',
+          enabled: true,
+          modalities: ['text', 'vision', 'reasoning'],
+        },
+      },
+    });
+    const claudeOpenaiRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'claude-opus-5-5',
+        systemPrompt: 'Static Claude system prompt',
+        prompt: 'hello claude via openai',
+      },
+    });
+    assert.equal(claudeOpenaiRes.isError, undefined, JSON.stringify(claudeOpenaiRes));
+    assert.ok(claudeOpenaiRes.content[0].text.includes('oaiCache=true:'));
+    assert.ok(claudeOpenaiRes.content[0].text.includes('cache_write: 512'));
+
+    const claudeCacheFallback = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'claude-opus-5-5',
+        prompt: 'reject-openai-cache-control',
+      },
+    });
+    assert.equal(claudeCacheFallback.isError, undefined, JSON.stringify(claudeCacheFallback));
+    assert.ok(claudeCacheFallback.content[0].text.includes('oaiCache=false:reject-openai-cache-control'));
   } finally {
     await client.close();
     await mock.close();

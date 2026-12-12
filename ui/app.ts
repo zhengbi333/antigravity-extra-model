@@ -104,7 +104,7 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.6.0' }, {});
+const app = new App({ name: 'Extra Model', version: '0.7.0' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';
@@ -500,6 +500,14 @@ function renderProviderSection(): void {
     `
     : '';
 
+  const hasClaudeModelUnderOpenAI =
+    !isNew &&
+    currentProvider.protocol === 'openai' &&
+    currentProvider.models.some((m) => m.enabled && /claude/i.test(m.id));
+  const claudeCacheTipHtml = hasClaudeModelUnderOpenAI
+    ? `<div class="inline-banner info" style="margin-top:8px;"><span>${esc(s.claudeOpenaiCacheTip)}</span></div>`
+    : '';
+
   const summaryBarHtml = !isNew
     ? `
       <div class="provider-summary-bar">
@@ -653,7 +661,7 @@ function renderProviderSection(): void {
     `;
   }
 
-  container.innerHTML = `<div class="card">${summaryBarHtml}${bannerHtml}${formHtml}</div>`;
+  container.innerHTML = `<div class="card">${summaryBarHtml}${bannerHtml}${claudeCacheTipHtml}${formHtml}</div>`;
   bindProviderSectionEvents(currentProvider, bannerKey);
 }
 

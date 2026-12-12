@@ -9,6 +9,7 @@ import {
   ProviderStore,
   findProvider,
   inferModalitiesFromModelId,
+  isDedicatedImageGenModelId,
   normalizeTimeoutSeconds,
   resolveDefaultDataDir,
 } from './store.js';
@@ -396,7 +397,26 @@ async function main(): Promise<void> {
         imagePaths: z
           .array(z.string())
           .optional()
-          .describe('Optional local image file paths (only allowed when model has vision modality enabled)'),
+          .describe('Optional local image file paths (for vision models or image_gen editing via /images/edits)'),
+        imageSize: z
+          .string()
+          .optional()
+          .describe('Optional output image size for image_gen models (e.g. "1024x1024", "1536x1024", "1024x1536", "auto")'),
+        imageQuality: z
+          .string()
+          .optional()
+          .describe('Optional output image quality for image_gen models (e.g. "auto", "low", "medium", "high", "hd", "standard")'),
+        imageCount: z
+          .number()
+          .int()
+          .min(1)
+          .max(4)
+          .optional()
+          .describe('Optional number of images to generate (1-4) for image_gen models'),
+        outputDir: z
+          .string()
+          .optional()
+          .describe('Optional local directory path to save generated images (defaults to ${PLUGIN_DATA}/generated-images)'),
         temperature: z.number().min(0).max(2).optional(),
         maxTokens: z.number().int().positive().optional(),
         reasoningEffort: REASONING_ENUM.optional().describe(
@@ -440,9 +460,14 @@ async function main(): Promise<void> {
           `Model "${modelCfg.id}" under "${provider.name}" is currently disabled. Enable it in Extra Model settings before calling.`,
         );
       }
-      if (args.imagePaths && args.imagePaths.length > 0 && !modelCfg.modalities.includes('vision')) {
+      if (
+        args.imagePaths &&
+        args.imagePaths.length > 0 &&
+        !modelCfg.modalities.includes('vision') &&
+        !modelCfg.modalities.includes('image_gen')
+      ) {
         return errorResult(
-          `Model "${modelCfg.id}" does not have the "vision" modality enabled in Extra Model settings.`,
+          `Model "${modelCfg.id}" does not have the "vision" or "image_gen" modality enabled in Extra Model settings.`,
         );
       }
 
@@ -539,6 +564,11 @@ async function main(): Promise<void> {
         typeof args.timeoutSeconds === 'number'
           ? normalizeTimeoutSeconds(args.timeoutSeconds)
           : data.requestTimeoutSeconds;
+      const isImageGenRequest =
+        isDedicatedImageGenModelId(modelCfg.id) ||
+        (modelCfg.modalities.includes('image_gen') && !modelCfg.modalities.includes('text')) ||
+        Boolean(args.imageSize || args.imageQuality || args.imageCount);
+      const imageOutputDir = args.outputDir?.trim() || path.join(dataDir, 'generated-images');
 
       try {
         const result = await invokeExtraModel(provider, modelCfg.id, {
@@ -546,6 +576,11 @@ async function main(): Promise<void> {
           messages: callMessages,
           systemPrompt: callSystemPrompt,
           imagePaths: args.imagePaths,
+          imageSize: args.imageSize,
+          imageQuality: args.imageQuality,
+          imageCount: args.imageCount,
+          imageOutputDir,
+          allowImageGenEndpoint: isImageGenRequest,
           temperature: args.temperature,
           maxTokens: args.maxTokens,
           reasoningEffort: effectiveReasoning,
@@ -555,7 +590,7 @@ async function main(): Promise<void> {
         });
 
         let sessionTurn: number | undefined;
-        if (sessionKey) {
+        if (sessionKey && !(result.generatedImages && result.generatedImages.length > 0)) {
           const updatedMessages = [...(existingSession?.messages ?? []), ...newNonSystemTurnMessages];
           if (result.text.trim()) {
             updatedMessages.push({ role: 'assistant', content: result.text });
@@ -584,7 +619,11 @@ async function main(): Promise<void> {
         ) {
           cacheBits.push(`cache_write: ${result.usage.cacheCreationTokens}`);
         }
-        const transportMode = result.streamed ? 'stream' : 'sync';
+        const transportMode = result.generatedImages?.length
+          ? 'image'
+          : result.streamed
+            ? 'stream'
+            : 'sync';
         const tokenSegment = result.usage?.totalTokens
           ? ` · ${result.usage.totalTokens} tokens${cacheBits.length > 0 ? ` (${cacheBits.join(', ')})` : ''}`
           : cacheBits.length > 0
@@ -594,11 +633,15 @@ async function main(): Promise<void> {
           attachedFiles.fileCount > 0
             ? ` · files: ${attachedFiles.fileCount} (${(attachedFiles.totalBytes / 1024).toFixed(1)}KB)`
             : '';
+        const imagesSegment =
+          result.generatedImages && result.generatedImages.length > 0
+            ? ` · images: ${result.generatedImages.length}`
+            : '';
         const sessionSegment =
           cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
 
         const parts: string[] = [
-          `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${sessionSegment}]`,
+          `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${imagesSegment}${sessionSegment}]`,
         ];
         if (result.reasoning) {
           parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);

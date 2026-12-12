@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import type {
   CallExtraModelParams,
   ChatMessage,
+  GeneratedImageArtifact,
   InvokeModelResult,
   ProtocolType,
   ProviderConfig,
@@ -15,7 +17,12 @@ const REASONING_BUDGET_TOKENS: Record<Exclude<ReasoningEffort, 'auto' | 'none'>,
   high: 16384,
   xhigh: 32768,
 };
-import { normalizeTimeoutSeconds, resolveProviderApiKey } from './store.js';
+import {
+  isDedicatedImageGenModelId,
+  normalizeTimeoutSeconds,
+  resolveDefaultDataDir,
+  resolveProviderApiKey,
+} from './store.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHED_FILES = 10;
@@ -25,8 +32,101 @@ const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 const unsupportedCacheKeyTargets = new Set<string>();
 const unsupportedStreamOptionsTargets = new Set<string>();
 const unsupportedReasoningEffortTargets = new Set<string>();
+const unsupportedOpenAICacheControlTargets = new Set<string>();
 const unsupportedAnthropicCacheControlTargets = new Set<string>();
+const unsupportedAnthropicBetaTargets = new Set<string>();
+const unsupportedAnthropicMetadataTargets = new Set<string>();
 const adaptiveAnthropicThinkingTargets = new Set<string>();
+
+function isClaudeModelId(modelId: string): boolean {
+  return /claude|anthropic/i.test(modelId);
+}
+
+function deriveAnthropicStickyUserId(cacheScope: string): string {
+  const hash = crypto.createHash('sha256').update(cacheScope).digest('hex');
+  const uuidHex = crypto.createHash('md5').update(cacheScope).digest('hex');
+  const uuid = `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-4${uuidHex.slice(13, 16)}-a${uuidHex.slice(17, 20)}-${uuidHex.slice(20, 32)}`;
+  return `user_${hash}_account__session_${uuid}`;
+}
+
+function detectImageTypeFromBuffer(buf: Buffer, mimeHint?: string): { mimeType: string; ext: string } {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { mimeType: 'image/png', ext: 'png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg' };
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', ext: 'webp' };
+  }
+  if (buf.length >= 6 && buf.subarray(0, 4).toString('ascii') === 'GIF8') {
+    return { mimeType: 'image/gif', ext: 'gif' };
+  }
+  const lower = (mimeHint ?? '').toLowerCase();
+  if (lower.includes('jpeg') || lower.includes('jpg')) return { mimeType: 'image/jpeg', ext: 'jpg' };
+  if (lower.includes('webp')) return { mimeType: 'image/webp', ext: 'webp' };
+  if (lower.includes('gif')) return { mimeType: 'image/gif', ext: 'gif' };
+  return { mimeType: 'image/png', ext: 'png' };
+}
+
+async function saveGeneratedImageBuffer(
+  buf: Buffer,
+  outputDir: string,
+  mimeHint?: string,
+  revisedPrompt?: string,
+): Promise<GeneratedImageArtifact> {
+  const { mimeType, ext } = detectImageTypeFromBuffer(buf, mimeHint);
+  await fs.mkdir(outputDir, { recursive: true });
+  const fileName = `img_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  const fullPath = path.join(outputDir, fileName);
+  await fs.writeFile(fullPath, buf);
+  return {
+    path: fullPath,
+    mimeType,
+    bytes: buf.length,
+    revisedPrompt,
+  };
+}
+
+async function downloadImageUrlToFile(
+  rawUrl: string,
+  outputDir: string,
+  timeoutMs: number,
+  secretToRedact: string,
+  revisedPrompt?: string,
+): Promise<GeneratedImageArtifact> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid generated image URL returned by upstream: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported generated image URL protocol: ${parsed.protocol}`);
+  }
+  const deadline = createDeadline(timeoutMs);
+  try {
+    const response = await fetch(parsed.toString(), { signal: deadline.signal });
+    if (!response.ok) {
+      throw new Error(`Failed downloading generated image (HTTP ${response.status})`);
+    }
+    const contentType = response.headers.get('content-type') ?? undefined;
+    const arrayBuf = await response.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    return await saveGeneratedImageBuffer(buf, outputDir, contentType, revisedPrompt);
+  } catch (err) {
+    if (deadline.timedOut()) {
+      throw formatTimeoutError(timeoutMs);
+    }
+    throw new Error(redactErrorText((err as Error).message || String(err), secretToRedact));
+  } finally {
+    deadline.dispose();
+  }
+}
 
 const BLOCKED_SECRET_BASENAME_PATTERNS: readonly RegExp[] = [
   /^\.env(\..+)?$/i,
@@ -658,11 +758,17 @@ export type OpenAIRawUsage = {
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
+  input_tokens?: number;
+  output_tokens?: number;
   prompt_cache_hit_tokens?: number;
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
+  input_tokens_details?: {
+    cached_tokens?: number;
+  };
   prompt_tokens_details?: {
     cached_tokens?: number;
+    cache_write_tokens?: number;
     cache_creation_tokens?: number;
   };
 };
@@ -671,14 +777,24 @@ function buildOpenAIUsage(raw?: OpenAIRawUsage): InvokeModelResult['usage'] | un
   if (!raw) return undefined;
   const cachedTokens =
     raw.prompt_tokens_details?.cached_tokens ??
+    raw.input_tokens_details?.cached_tokens ??
     raw.prompt_cache_hit_tokens ??
     raw.cache_read_input_tokens;
   const cacheCreationTokens =
-    raw.cache_creation_input_tokens ?? raw.prompt_tokens_details?.cache_creation_tokens;
+    raw.cache_creation_input_tokens ??
+    raw.prompt_tokens_details?.cache_write_tokens ??
+    raw.prompt_tokens_details?.cache_creation_tokens;
+  const promptTokens = raw.prompt_tokens ?? raw.input_tokens;
+  const completionTokens = raw.completion_tokens ?? raw.output_tokens;
+  const totalTokens =
+    raw.total_tokens ??
+    (typeof promptTokens === 'number' || typeof completionTokens === 'number'
+      ? (promptTokens ?? 0) + (completionTokens ?? 0)
+      : undefined);
   return {
-    promptTokens: raw.prompt_tokens,
-    completionTokens: raw.completion_tokens,
-    totalTokens: raw.total_tokens,
+    promptTokens,
+    completionTokens,
+    totalTokens,
     cachedTokens: typeof cachedTokens === 'number' ? cachedTokens : undefined,
     cacheCreationTokens:
       typeof cacheCreationTokens === 'number' ? cacheCreationTokens : undefined,
@@ -711,7 +827,13 @@ function buildAnthropicUsage(raw?: AnthropicRawUsage): InvokeModelResult['usage'
 interface GeminiCandidateResponse {
   candidates?: Array<{
     finishReason?: string;
-    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+    content?: {
+      parts?: Array<{
+        text?: string;
+        thought?: boolean;
+        inlineData?: { mimeType?: string; data?: string };
+      }>;
+    };
   }>;
   usageMetadata?: {
     promptTokenCount?: number;
@@ -737,6 +859,149 @@ function buildGeminiUsage(
   };
 }
 
+function extractImagePromptText(params: CallExtraModelParams, messages: ChatMessage[]): string {
+  const parts: string[] = [];
+  if (params.systemPrompt?.trim()) parts.push(params.systemPrompt.trim());
+  for (const m of messages) {
+    if (m.role !== 'assistant' && m.content.trim()) {
+      parts.push(m.content.trim());
+    }
+  }
+  const combined = parts.join('\n\n').trim();
+  if (!combined) {
+    throw new Error('Image generation requires a non-empty prompt.');
+  }
+  return combined;
+}
+
+async function invokeOpenAIImageEndpoint(
+  provider: ProviderConfig,
+  modelId: string,
+  params: CallExtraModelParams,
+  messages: ChatMessage[],
+  images: ResolvedImage[],
+  apiKey: string,
+  callTimeoutMs: number,
+  startedAt: number,
+): Promise<InvokeModelResult> {
+  const promptText = extractImagePromptText(params, messages);
+  const outputDir = params.imageOutputDir?.trim() || path.join(resolveDefaultDataDir(), 'generated-images');
+  const isEdit = images.length > 0;
+  const endpoint = buildEndpointUrl(
+    provider.baseUrl,
+    'openai',
+    isEdit ? '/images/edits' : '/images/generations',
+  );
+
+  let res: { ok: boolean; status: number; data: unknown; rawText: string };
+  if (isEdit) {
+    const headers: Record<string, string> = {};
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+    const form = new FormData();
+    form.append('model', modelId);
+    form.append('prompt', promptText);
+    if (params.imageCount && params.imageCount > 0) form.append('n', String(params.imageCount));
+    if (params.imageSize?.trim()) form.append('size', params.imageSize.trim());
+    if (params.imageQuality?.trim()) form.append('quality', params.imageQuality.trim());
+    const fieldName = images.length > 1 ? 'image[]' : 'image';
+    images.forEach((img, idx) => {
+      const ext = img.mimeType.includes('jpeg')
+        ? 'jpg'
+        : img.mimeType.includes('webp')
+          ? 'webp'
+          : img.mimeType.includes('gif')
+            ? 'gif'
+            : 'png';
+      const rawBuf = Buffer.from(img.base64, 'base64');
+      const blob = new Blob([Uint8Array.from(rawBuf)], { type: img.mimeType });
+      form.append(fieldName, blob, `input_${idx}.${ext}`);
+    });
+    res = await fetchJsonWithTimeout(
+      endpoint,
+      { method: 'POST', headers, body: form },
+      callTimeoutMs,
+      apiKey,
+    );
+  } else {
+    const headers = buildAuthHeaders('openai', apiKey);
+    const body: Record<string, unknown> = {
+      model: modelId,
+      prompt: promptText,
+    };
+    if (params.imageCount && params.imageCount > 0) body.n = params.imageCount;
+    if (params.imageSize?.trim()) body.size = params.imageSize.trim();
+    if (params.imageQuality?.trim()) body.quality = params.imageQuality.trim();
+    res = await fetchJsonWithTimeout(
+      endpoint,
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      callTimeoutMs,
+      apiKey,
+    );
+  }
+
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+  }
+
+  const parsed = res.data as {
+    data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string; mime_type?: string }>;
+    usage?: OpenAIRawUsage;
+    error?: { message?: string };
+  };
+  if (parsed?.error?.message) {
+    throw new Error(redactErrorText(parsed.error.message, apiKey));
+  }
+
+  const items = Array.isArray(parsed?.data) ? parsed.data : [];
+  if (items.length === 0) {
+    throw new Error('Upstream image endpoint returned no image items.');
+  }
+
+  const generatedImages: GeneratedImageArtifact[] = [];
+  for (const item of items) {
+    if (typeof item.b64_json === 'string' && item.b64_json.trim()) {
+      let b64 = item.b64_json.trim();
+      let mimeHint = item.mime_type;
+      const dataUrlMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(b64);
+      if (dataUrlMatch) {
+        mimeHint = dataUrlMatch[1];
+        b64 = dataUrlMatch[2];
+      }
+      const buf = Buffer.from(b64, 'base64');
+      generatedImages.push(
+        await saveGeneratedImageBuffer(buf, outputDir, mimeHint, item.revised_prompt),
+      );
+    } else if (typeof item.url === 'string' && item.url.trim()) {
+      generatedImages.push(
+        await downloadImageUrlToFile(
+          item.url.trim(),
+          outputDir,
+          callTimeoutMs,
+          apiKey,
+          item.revised_prompt,
+        ),
+      );
+    }
+  }
+
+  if (generatedImages.length === 0) {
+    throw new Error('Upstream image items contained neither b64_json nor downloadable url.');
+  }
+
+  const lines = generatedImages.map(
+    (img, i) =>
+      `Image ${i + 1}: ${img.path} (${img.mimeType}, ${(img.bytes / 1024).toFixed(1)} KB)${img.revisedPrompt ? `\nRevised prompt: ${img.revisedPrompt}` : ''}`,
+  );
+
+  return {
+    text: lines.join('\n'),
+    streamed: false,
+    generatedImages,
+    usage: buildOpenAIUsage(parsed?.usage),
+    latencyMs: Date.now() - startedAt,
+  };
+}
+
 /**
  * Invokes an enabled model on a configured upstream provider.
  */
@@ -751,34 +1016,31 @@ export async function invokeExtraModel(
   const images = await resolveImages(params.imagePaths);
   const stream = params.stream !== false;
   const callTimeoutMs = normalizeTimeoutSeconds(params.timeoutSeconds) * 1000;
+  const outputDir = params.imageOutputDir?.trim() || path.join(resolveDefaultDataDir(), 'generated-images');
   const startedAt = Date.now();
 
   if (provider.protocol === 'openai') {
-    const endpoint = buildEndpointUrl(provider.baseUrl, 'openai', '/chat/completions');
-    const payloadMessages: Array<Record<string, unknown>> = [];
-
-    if (params.systemPrompt?.trim()) {
-      payloadMessages.push({ role: 'system', content: params.systemPrompt.trim() });
+    const preferImageEndpoint = Boolean(
+      params.allowImageGenEndpoint ||
+        isDedicatedImageGenModelId(modelId) ||
+        params.imageSize ||
+        params.imageQuality ||
+        params.imageCount,
+    );
+    if (preferImageEndpoint) {
+      return await invokeOpenAIImageEndpoint(
+        provider,
+        modelId,
+        params,
+        messages,
+        images,
+        apiKey,
+        callTimeoutMs,
+        startedAt,
+      );
     }
 
-    const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
-    const attachIdx = lastUserIdx >= 0 ? messages.length - 1 - lastUserIdx : -1;
-
-    messages.forEach((msg, idx) => {
-      if (idx === attachIdx && images.length > 0) {
-        const parts: Array<Record<string, unknown>> = [{ type: 'text', text: msg.content }];
-        for (const img of images) {
-          parts.push({
-            type: 'image_url',
-            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
-          });
-        }
-        payloadMessages.push({ role: msg.role, content: parts });
-      } else {
-        payloadMessages.push({ role: msg.role, content: msg.content });
-      }
-    });
-
+    const endpoint = buildEndpointUrl(provider.baseUrl, 'openai', '/chat/completions');
     const targetKey = `${provider.id}::${modelId}`;
     let useCacheKey = Boolean(params.cacheKey && !unsupportedCacheKeyTargets.has(targetKey));
     let useStreamOptions = Boolean(stream && !unsupportedStreamOptionsTargets.has(targetKey));
@@ -787,8 +1049,57 @@ export async function invokeExtraModel(
         params.reasoningEffort !== 'auto' &&
         !unsupportedReasoningEffortTargets.has(targetKey),
     );
+    let useOpenAICacheControl = Boolean(
+      isClaudeModelId(modelId) && !unsupportedOpenAICacheControlTargets.has(targetKey),
+    );
+
+    const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
+    const attachIdx = lastUserIdx >= 0 ? messages.length - 1 - lastUserIdx : -1;
 
     const buildOpenAIBody = () => {
+      const payloadMessages: Array<Record<string, unknown>> = [];
+      if (params.systemPrompt?.trim()) {
+        const sysText = params.systemPrompt.trim();
+        payloadMessages.push({
+          role: 'system',
+          content: useOpenAICacheControl
+            ? [{ type: 'text', text: sysText, cache_control: { type: 'ephemeral' } }]
+            : sysText,
+        });
+      }
+
+      messages.forEach((msg, idx) => {
+        const isBreakpoint =
+          useOpenAICacheControl &&
+          msg.role !== 'system' &&
+          (idx === messages.length - 1 || (messages.length >= 3 && idx === messages.length - 3));
+        if (idx === attachIdx && images.length > 0) {
+          const textPart: Record<string, unknown> = { type: 'text', text: msg.content };
+          if (isBreakpoint) textPart.cache_control = { type: 'ephemeral' };
+          const parts: Array<Record<string, unknown>> = [textPart];
+          for (const img of images) {
+            parts.push({
+              type: 'image_url',
+              image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+            });
+          }
+          payloadMessages.push({ role: msg.role, content: parts });
+        } else if (isBreakpoint || (useOpenAICacheControl && msg.role === 'system')) {
+          payloadMessages.push({
+            role: msg.role,
+            content: [
+              {
+                type: 'text',
+                text: msg.content,
+                cache_control: { type: 'ephemeral' },
+              },
+            ],
+          });
+        } else {
+          payloadMessages.push({ role: msg.role, content: msg.content });
+        }
+      });
+
       const body: Record<string, unknown> = {
         model: modelId,
         messages: payloadMessages,
@@ -808,6 +1119,15 @@ export async function invokeExtraModel(
         }
       }
       return body;
+    };
+
+    const shouldFallbackToImageEndpoint = (status: number, rawText: string): boolean => {
+      return (
+        (status === 400 || status === 404 || status === 422) &&
+        /\/images\/generations|\/images\/edits|image model.*chat|cannot be used on chat/i.test(
+          rawText,
+        )
+      );
     };
 
     const handleOpenAICompatFallback = (status: number, rawText: string): boolean => {
@@ -831,6 +1151,14 @@ export async function invokeExtraModel(
       ) {
         unsupportedCacheKeyTargets.add(targetKey);
         useCacheKey = false;
+        changed = true;
+      }
+      if (
+        useOpenAICacheControl &&
+        /cache_control|content.*string|expected.*string|invalid.*content/i.test(rawText)
+      ) {
+        unsupportedOpenAICacheControlTargets.add(targetKey);
+        useOpenAICacheControl = false;
         changed = true;
       }
       if (
@@ -872,7 +1200,7 @@ export async function invokeExtraModel(
     };
 
     if (!stream) {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
         const res = await fetchJsonWithTimeout(
           endpoint,
           { method: 'POST', headers, body: JSON.stringify(buildOpenAIBody()) },
@@ -880,6 +1208,18 @@ export async function invokeExtraModel(
           apiKey,
         );
         if (res.ok) return parseOpenAIJsonResult(res.data);
+        if (shouldFallbackToImageEndpoint(res.status, res.rawText)) {
+          return await invokeOpenAIImageEndpoint(
+            provider,
+            modelId,
+            params,
+            messages,
+            images,
+            apiKey,
+            callTimeoutMs,
+            startedAt,
+          );
+        }
         if (!handleOpenAICompatFallback(res.status, res.rawText)) {
           throw new Error(`HTTP ${res.status}: ${res.rawText}`);
         }
@@ -896,9 +1236,10 @@ export async function invokeExtraModel(
       const onEvent = (evt: SseEvent) => {
         let chunk: {
           error?: { message?: string };
+          delta?: { type?: string; text?: string; thinking?: string };
           choices?: Array<{
             finish_reason?: string | null;
-            delta?: { content?: unknown; reasoning_content?: string; reasoning?: string };
+            delta?: { content?: unknown; text?: string; reasoning_content?: string; reasoning?: string };
             message?: { content?: unknown; reasoning_content?: string; reasoning?: string };
           }>;
           usage?: OpenAIRawUsage | null;
@@ -913,7 +1254,9 @@ export async function invokeExtraModel(
         }
         const choice = chunk?.choices?.[0];
         if (choice?.delta) {
-          const dText = extractOpenAITextContent(choice.delta.content);
+          const dText =
+            extractOpenAITextContent(choice.delta.content) ||
+            (typeof choice.delta.text === 'string' ? choice.delta.text : '');
           if (dText) textParts.push(dText);
           const dReason = choice.delta.reasoning_content ?? choice.delta.reasoning;
           if (typeof dReason === 'string' && dReason) reasoningParts.push(dReason);
@@ -922,6 +1265,10 @@ export async function invokeExtraModel(
           if (mText) textParts.push(mText);
           const mReason = choice.message.reasoning_content ?? choice.message.reasoning;
           if (typeof mReason === 'string' && mReason) reasoningParts.push(mReason);
+        } else if (chunk?.delta?.type === 'text_delta' && typeof chunk.delta.text === 'string') {
+          textParts.push(chunk.delta.text);
+        } else if (chunk?.delta?.type === 'thinking_delta' && typeof chunk.delta.thinking === 'string') {
+          reasoningParts.push(chunk.delta.thinking);
         }
         if (choice?.finish_reason) {
           finishReason = choice.finish_reason;
@@ -955,11 +1302,23 @@ export async function invokeExtraModel(
       };
     };
 
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
       const streamRun = executeOpenAIStream();
       const res = await streamRun.run();
       if (res.ok) {
         return res.mode === 'json' ? streamRun.finalize(res.data) : streamRun.finalize();
+      }
+      if (shouldFallbackToImageEndpoint(res.status, res.rawText)) {
+        return await invokeOpenAIImageEndpoint(
+          provider,
+          modelId,
+          params,
+          messages,
+          images,
+          apiKey,
+          callTimeoutMs,
+          startedAt,
+        );
       }
       if (!handleOpenAICompatFallback(res.status, res.rawText)) {
         throw new Error(`HTTP ${res.status}: ${res.rawText}`);
@@ -990,7 +1349,19 @@ export async function invokeExtraModel(
     const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
     const targetKey = `${provider.id}::${modelId}`;
     let useCacheControl = !unsupportedAnthropicCacheControlTargets.has(targetKey);
+    let useBetaHeader = useCacheControl && !unsupportedAnthropicBetaTargets.has(targetKey);
+    let useStickyMetadata = Boolean(
+      params.cacheKey && !unsupportedAnthropicMetadataTargets.has(targetKey),
+    );
     let useAdaptiveThinking = adaptiveAnthropicThinkingTargets.has(targetKey);
+
+    const buildAnthropicHeaders = (): Record<string, string> => {
+      if (!useBetaHeader) return headers;
+      return {
+        ...headers,
+        'anthropic-beta': 'prompt-caching-2024-07-31',
+      };
+    };
 
     const buildAnthropicPayload = (): Record<string, unknown> => {
       const anthropicMessages = nonSystem.map((msg, idx) => {
@@ -1033,6 +1404,11 @@ export async function invokeExtraModel(
       if (stream) {
         payload.stream = true;
       }
+      if (useStickyMetadata && params.cacheKey) {
+        payload.metadata = {
+          user_id: deriveAnthropicStickyUserId(params.cacheKey),
+        };
+      }
       if (systemParts.length > 0) {
         const joinedSystem = systemParts.join('\n\n');
         payload.system = useCacheControl
@@ -1065,6 +1441,17 @@ export async function invokeExtraModel(
       if (useCacheControl && /cache_control/i.test(rawText)) {
         unsupportedAnthropicCacheControlTargets.add(targetKey);
         useCacheControl = false;
+        useBetaHeader = false;
+        changed = true;
+      }
+      if (useBetaHeader && /anthropic-beta|prompt-caching|beta/i.test(rawText)) {
+        unsupportedAnthropicBetaTargets.add(targetKey);
+        useBetaHeader = false;
+        changed = true;
+      }
+      if (useStickyMetadata && /metadata|user_id/i.test(rawText)) {
+        unsupportedAnthropicMetadataTargets.add(targetKey);
+        useStickyMetadata = false;
         changed = true;
       }
       if (
@@ -1112,10 +1499,10 @@ export async function invokeExtraModel(
     };
 
     if (!stream) {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
         const res = await fetchJsonWithTimeout(
           endpoint,
-          { method: 'POST', headers, body: JSON.stringify(buildAnthropicPayload()) },
+          { method: 'POST', headers: buildAnthropicHeaders(), body: JSON.stringify(buildAnthropicPayload()) },
           callTimeoutMs,
           apiKey,
         );
@@ -1196,7 +1583,7 @@ export async function invokeExtraModel(
         run: () =>
           fetchSseOrJsonWithTimeout(
             endpoint,
-            { method: 'POST', headers, body: JSON.stringify(buildAnthropicPayload()) },
+            { method: 'POST', headers: buildAnthropicHeaders(), body: JSON.stringify(buildAnthropicPayload()) },
             callTimeoutMs,
             apiKey,
             onEvent,
@@ -1216,7 +1603,7 @@ export async function invokeExtraModel(
       };
     };
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       const antAttempt = executeAnthropicStream();
       const res = await antAttempt.run();
       if (res.ok) {
@@ -1286,12 +1673,13 @@ export async function invokeExtraModel(
   }
   if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
 
-  const parseGeminiCandidates = (
+  const parseGeminiCandidates = async (
     items: GeminiCandidateResponse[],
     wasStreamed: boolean,
-  ): InvokeModelResult => {
+  ): Promise<InvokeModelResult> => {
     const textParts: string[] = [];
     const thoughtParts: string[] = [];
+    const generatedImages: GeneratedImageArtifact[] = [];
     let finishReason: string | undefined;
     let lastMeta: GeminiCandidateResponse['usageMetadata'] | undefined;
 
@@ -1302,22 +1690,37 @@ export async function invokeExtraModel(
       const cand = item?.candidates?.[0];
       if (cand?.finishReason) finishReason = cand.finishReason;
       for (const p of cand?.content?.parts ?? []) {
-        if (typeof p.text !== 'string') continue;
-        if (p.thought) {
-          thoughtParts.push(p.text);
-        } else {
-          textParts.push(p.text);
+        if (typeof p.text === 'string') {
+          if (p.thought) {
+            thoughtParts.push(p.text);
+          } else {
+            textParts.push(p.text);
+          }
+        }
+        if (p.inlineData?.data) {
+          const buf = Buffer.from(p.inlineData.data, 'base64');
+          generatedImages.push(
+            await saveGeneratedImageBuffer(buf, outputDir, p.inlineData.mimeType),
+          );
         }
       }
       if (item?.usageMetadata) lastMeta = item.usageMetadata;
     }
 
+    const imageSummary = generatedImages
+      .map(
+        (img, idx) =>
+          `Image ${idx + 1}: ${img.path} (${img.mimeType}, ${(img.bytes / 1024).toFixed(1)} KB)`,
+      )
+      .join('\n');
+    const combinedText = [textParts.join(''), imageSummary].filter(Boolean).join('\n\n');
     const thoughts = thoughtParts.join('');
     return {
-      text: textParts.join(''),
+      text: combinedText,
       reasoning: thoughts.trim() ? thoughts : undefined,
       finishReason,
       streamed: wasStreamed,
+      generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
       usage: buildGeminiUsage(lastMeta),
       latencyMs: Date.now() - startedAt,
     };
@@ -1331,7 +1734,7 @@ export async function invokeExtraModel(
       apiKey,
     );
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.rawText}`);
-    return parseGeminiCandidates([res.data as GeminiCandidateResponse], false);
+    return await parseGeminiCandidates([res.data as GeminiCandidateResponse], false);
   }
 
   const sseItems: GeminiCandidateResponse[] = [];
@@ -1359,7 +1762,7 @@ export async function invokeExtraModel(
     const arr = Array.isArray(res.data)
       ? (res.data as GeminiCandidateResponse[])
       : [res.data as GeminiCandidateResponse];
-    return parseGeminiCandidates(arr, false);
+    return await parseGeminiCandidates(arr, false);
   }
-  return parseGeminiCandidates(sseItems, true);
+  return await parseGeminiCandidates(sseItems, true);
 }

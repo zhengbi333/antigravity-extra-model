@@ -146,6 +146,13 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface GeneratedImageArtifact {
+  path: string;
+  mimeType: string;
+  bytes: number;
+  revisedPrompt?: string;
+}
+
 export interface CallExtraModelParams {
   prompt?: string;
   messages?: ChatMessage[];
@@ -153,12 +160,17 @@ export interface CallExtraModelParams {
   filePaths?: string[];
   blockedDataDir?: string;
   imagePaths?: string[];
+  imageSize?: string;
+  imageQuality?: string;
+  imageCount?: number;
+  imageOutputDir?: string;
   temperature?: number;
   maxTokens?: number;
   reasoningEffort?: ReasoningEffort;
   cacheKey?: string;
   stream?: boolean;
   timeoutSeconds?: number;
+  allowImageGenEndpoint?: boolean;
 }
 
 export interface InvokeModelResult {
@@ -166,6 +178,7 @@ export interface InvokeModelResult {
   reasoning?: string;
   finishReason?: string;
   streamed?: boolean;
+  generatedImages?: GeneratedImageArtifact[];
   usage?: {
     promptTokens?: number;
     completionTokens?: number;

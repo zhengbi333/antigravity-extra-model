@@ -116,6 +116,7 @@ export interface UiStrings {
   toastModeAuto: string;
   toastModeManual: string;
   toastModeFail: (msg: string) => string;
+  claudeOpenaiCacheTip: string;
   updateBtnTitle: (ver: string, hasUpdate: boolean) => string;
   updateBannerTitle: (latest: string, current: string) => string;
   updateBannerView: string;
@@ -264,6 +265,8 @@ const ZH: UiStrings = {
   toastModeAuto: '已切至「智能协同」：大型任务与 /swarm 将自动协同已启用模型并自适应思考强度',
   toastModeManual: '已切至「仅手动」：仅在你明确指定时才调用第三方 API',
   toastModeFail: (m) => `切换调度策略失败：${m}`,
+  claudeOpenaiCacheTip:
+    '提示：若你的中转站支持 Anthropic 原生接口 (/v1/messages)，将 Claude 渠道的「协议」从 OpenAI 切换为 Anthropic 原生可启用粘性会话与 99%+ Prompt Cache 命中。',
   updateBtnTitle: (ver, hasUpdate) =>
     hasUpdate ? `发现新版本（当前 v${ver}），点击查看更新内容与命令` : `当前版本 v${ver}，点击检查更新`,
   updateBannerTitle: (latest, current) => `发现新版本 v${latest}（当前 v${current}）`,
@@ -435,6 +438,8 @@ const EN: UiStrings = {
   toastModeAuto: 'Switched to Auto: complex tasks & /swarm may dispatch enabled models with adaptive effort',
   toastModeManual: 'Switched to Manual: third-party APIs are called only when explicitly requested',
   toastModeFail: (m) => `Failed to switch dispatch mode: ${m}`,
+  claudeOpenaiCacheTip:
+    'Tip: If your relay supports native Anthropic (/v1/messages), switching this Claude provider Protocol from OpenAI to Anthropic enables sticky-session prompt caching.',
   updateBtnTitle: (ver, hasUpdate) =>
     hasUpdate
       ? `New release available (current v${ver}) — click to view release notes & update command`
