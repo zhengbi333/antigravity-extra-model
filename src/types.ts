@@ -9,6 +9,7 @@ export type ProtocolType = 'openai' | 'anthropic' | 'gemini';
 export type ModalityType =
   | 'text'
   | 'vision'
+  | 'audio'
   | 'reasoning'
   | 'tools'
   | 'long_context'
@@ -17,6 +18,7 @@ export type ModalityType =
 export const ALL_MODALITIES: readonly ModalityType[] = [
   'text',
   'vision',
+  'audio',
   'reasoning',
   'tools',
   'long_context',
@@ -160,6 +162,7 @@ export interface CallExtraModelParams {
   filePaths?: string[];
   blockedDataDir?: string;
   imagePaths?: string[];
+  audioPaths?: string[];
   imageSize?: string;
   imageQuality?: string;
   imageCount?: number;

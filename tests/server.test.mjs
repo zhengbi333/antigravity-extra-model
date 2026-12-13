@@ -44,7 +44,16 @@ async function startMockUpstream() {
       assert.equal(req.headers.authorization, 'Bearer test-openai-secret');
       res.end(
         JSON.stringify({
-          data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-reasoner' }, { id: 'gpt-image-2.6' }],
+          data: [
+            { id: 'gpt-4o-mini' },
+            { id: 'deepseek-reasoner' },
+            { id: 'gpt-image-2.6' },
+            { id: 'gpt-6.3-astra' },
+            { id: 'gpt-4o-audio-preview' },
+            { id: 'whisper-1' },
+            { id: 'gemini-2.5-flash' },
+            { id: 'gemini-2.5-flash-tts' },
+          ],
         }),
       );
       return;
@@ -165,7 +174,20 @@ async function startMockUpstream() {
       const hasOpenAICacheControl = payload.messages.some(
         (m) => Array.isArray(m.content) && m.content.some((b) => b?.cache_control?.type === 'ephemeral'),
       );
-      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:oaiCache=${hasOpenAICacheControl}:${lastMsg}`;
+      const imageParts = Array.isArray(rawLastContent)
+        ? rawLastContent.filter((p) => p?.type === 'image_url')
+        : [];
+      const audioParts = Array.isArray(rawLastContent)
+        ? rawLastContent.filter((p) => p?.type === 'input_audio')
+        : [];
+      const audioDesc = audioParts
+        .map((p) => `${p.input_audio?.format}:${Buffer.from(p.input_audio?.data ?? '', 'base64').length}`)
+        .join(',');
+      const mediaSuffix =
+        imageParts.length > 0 || audioParts.length > 0
+          ? `:imgs=${imageParts.length}:audio=[${audioDesc}]`
+          : '';
+      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:oaiCache=${hasOpenAICacheControl}${mediaSuffix}:${lastMsg}`;
       const usageObj = {
         prompt_tokens: isMultiTurn ? 1500 : 10,
         completion_tokens: 5,
@@ -315,7 +337,15 @@ async function startMockUpstream() {
       assert.equal(req.headers['x-goog-api-key'], 'test-gemini-secret');
       const payload = JSON.parse(bodyText);
       assert.ok(Array.isArray(payload.contents) && payload.contents.length > 0, 'Gemini contents must not be empty');
-      const answerText = `gemini-ok:budget=${payload.generationConfig?.thinkingConfig?.thinkingBudget ?? 'unset'}`;
+      const lastParts = payload.contents.at(-1)?.parts ?? [];
+      const inlineParts = Array.isArray(lastParts)
+        ? lastParts.filter((p) => p?.inlineData)
+        : [];
+      const inlineDesc =
+        inlineParts.length > 0
+          ? `:inline=[${inlineParts.map((p) => `${p.inlineData?.mimeType}:${Buffer.from(p.inlineData?.data ?? '', 'base64').length}`).join(',')}]`
+          : '';
+      const answerText = `gemini-ok:budget=${payload.generationConfig?.thinkingConfig?.thinkingBudget ?? 'unset'}${inlineDesc}`;
       const usageMetadata = {
         promptTokenCount: 3,
         candidatesTokenCount: 2,
@@ -532,12 +562,20 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       arguments: { id: openaiId },
     });
     assert.equal(fetched.isError, undefined, JSON.stringify(fetched));
-    assert.equal(fetched.structuredContent.fetchedCount, 3);
-    assert.equal(fetched.structuredContent.added, 3);
-    const fetchedImageModel = fetched.structuredContent.providers
-      .find((p) => p.id === openaiId)
-      .models.find((m) => m.id === 'gpt-image-2.6');
+    assert.equal(fetched.structuredContent.fetchedCount, 8);
+    assert.equal(fetched.structuredContent.added, 8);
+    const fetchedOpenaiModels = fetched.structuredContent.providers.find((p) => p.id === openaiId).models;
+    const fetchedImageModel = fetchedOpenaiModels.find((m) => m.id === 'gpt-image-2.6');
     assert.deepEqual(fetchedImageModel.modalities, ['image_gen']);
+    const fetchedAstraModel = fetchedOpenaiModels.find((m) => m.id === 'gpt-6.3-astra');
+    assert.ok(fetchedAstraModel.modalities.includes('audio'), 'gpt-6.3-astra should infer audio modality');
+    assert.ok(fetchedAstraModel.modalities.includes('vision'), 'gpt-6.3-astra should infer vision modality');
+    const gpt4oAudioModel = fetchedOpenaiModels.find((m) => m.id === 'gpt-4o-audio-preview');
+    assert.ok(gpt4oAudioModel.modalities.includes('audio'));
+    assert.ok(!gpt4oAudioModel.modalities.includes('vision'), 'gpt-4o-audio-preview must not infer vision');
+    assert.ok(!fetchedOpenaiModels.find((m) => m.id === 'whisper-1').modalities.includes('audio'));
+    assert.ok(fetchedOpenaiModels.find((m) => m.id === 'gemini-2.5-flash').modalities.includes('audio'));
+    assert.ok(!fetchedOpenaiModels.find((m) => m.id === 'gemini-2.5-flash-tts').modalities.includes('audio'));
 
     const emptyVisible = await client.callTool({ name: 'list_extra_models', arguments: {} });
     assert.equal(emptyVisible.structuredContent.providers.length, 0);
@@ -912,7 +950,7 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
         },
       },
     });
-    const genImgOutDir = path.join(tmpDir, 'out-images');
+    const genImgOutDir = path.join(tmpDir, 'generated-images');
     const imgGenRes = await client.callTool({
       name: 'call_extra_model',
       arguments: {
@@ -1003,6 +1041,280 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     });
     assert.equal(claudeCacheFallback.isError, undefined, JSON.stringify(claudeCacheFallback));
     assert.ok(claudeCacheFallback.content[0].text.includes('oaiCache=false:reject-openai-cache-control'));
+
+    // 13. Native audio input recognition (OpenAI input_audio & Gemini inlineData) + validation guardrails
+    const audioBlocked = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: openaiId,
+        model: 'gpt-4o-mini',
+        prompt: 'transcribe audio',
+        audioPaths: ['data:audio/wav;base64,QUJDRA=='],
+      },
+    });
+    assert.equal(audioBlocked.isError, true);
+    assert.match(audioBlocked.content[0].text, /does not have the "audio" modality/i);
+
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: openaiId,
+        model: {
+          id: 'gpt-6.3-astra',
+          enabled: true,
+          modalities: ['text', 'vision', 'audio', 'reasoning', 'tools'],
+          reasoningEffort: 'auto',
+        },
+      },
+    });
+
+    const audioWorkDir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-model-audio-'));
+    try {
+      const wavFile = path.join(audioWorkDir, 'clip.wav');
+      const mp3File = path.join(audioWorkDir, 'voice.mp3');
+      const flacFile = path.join(audioWorkDir, 'lossless.flac');
+      const pngFile = path.join(audioWorkDir, 'frame.png');
+      const hugeWavFile = path.join(audioWorkDir, 'too-big.wav');
+      const midWavA = path.join(audioWorkDir, 'mid-a.wav');
+      const midWavB = path.join(audioWorkDir, 'mid-b.wav');
+      const blockedSiblingAudio = path.join(tmpDir, 'sibling-leak.wav');
+      await fs.writeFile(wavFile, Buffer.from('RIFF12345678')); // 12 bytes
+      await fs.writeFile(mp3File, Buffer.from('ID3audio')); // 8 bytes
+      await fs.writeFile(flacFile, Buffer.from('fLaCdata')); // 8 bytes
+      await fs.writeFile(pngFile, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])); // 8 bytes
+      await fs.writeFile(hugeWavFile, Buffer.alloc(15 * 1024 * 1024 + 16));
+      await fs.writeFile(midWavA, Buffer.alloc(11 * 1024 * 1024));
+      await fs.writeFile(midWavB, Buffer.alloc(11 * 1024 * 1024));
+      await fs.writeFile(blockedSiblingAudio, Buffer.from('RIFFsecret'));
+
+      const oaiAudioMixed = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          reasoningEffort: 'high',
+          imagePaths: [pngFile],
+          audioPaths: [wavFile, mp3File],
+          prompt: 'describe image and audio',
+        },
+      });
+      assert.equal(oaiAudioMixed.isError, undefined, JSON.stringify(oaiAudioMixed));
+      assert.ok(oaiAudioMixed.content[0].text.includes('· audio: 2'));
+      assert.ok(
+        oaiAudioMixed.content[0].text.includes(
+          'openai-ok:gpt-6.3-astra:high:msgs=1:cacheKey=yes:oaiCache=false:imgs=1:audio=[wav:12,mp3:8]:describe image and audio',
+        ),
+        `Unexpected mixed audio output: ${oaiAudioMixed.content[0].text}`,
+      );
+
+      // Compatibility retry (e.g. rejecting prompt_cache_key) must preserve attached audio parts
+      const oaiAudioRetry = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: [wavFile],
+          prompt: 'reject-cache-key',
+        },
+      });
+      assert.equal(oaiAudioRetry.isError, undefined, JSON.stringify(oaiAudioRetry));
+      assert.ok(
+        oaiAudioRetry.content[0].text.includes('cacheKey=no:oaiCache=false:imgs=0:audio=[wav:12]:reject-cache-key'),
+        `Retry lost audio: ${oaiAudioRetry.content[0].text}`,
+      );
+
+      // OpenAI Chat Completions rejects .flac cleanly before upstream request
+      const oaiUnsupportedAudio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: [flacFile],
+          prompt: 'listen flac',
+        },
+      });
+      assert.equal(oaiUnsupportedAudio.isError, true);
+      assert.match(oaiUnsupportedAudio.content[0].text, /Unsupported audio format "\.flac" for OpenAI Chat Completions/i);
+
+      // Reject > 15 MiB individual audio file & > 20 MiB aggregate audio budget before reading second file
+      const oversizedAudio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: [hugeWavFile],
+          prompt: 'too huge',
+        },
+      });
+      assert.equal(oversizedAudio.isError, true);
+      assert.match(oversizedAudio.content[0].text, /exceeds 15 MiB limit/i);
+
+      const aggregateOversizedAudio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: [midWavA, midWavB],
+          prompt: 'too huge combined',
+        },
+      });
+      assert.equal(aggregateOversizedAudio.isError, true);
+      assert.match(aggregateOversizedAudio.content[0].text, /Total attached media size exceeds 20 MiB limit/i);
+
+      // Reject > 10 attachments & malformed base64 data URLs ('YQ==AAAA') & plugin dataDir audio
+      const tooManyAudio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: Array.from({ length: 11 }, () => wavFile),
+          prompt: 'too many files',
+        },
+      });
+      assert.equal(tooManyAudio.isError, true);
+      assert.match(tooManyAudio.content[0].text, /At most 10 image\/audio attachments/i);
+
+      const badBase64Audio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: ['data:audio/wav;base64,YQ==AAAA'],
+          prompt: 'malformed b64',
+        },
+      });
+      assert.equal(badBase64Audio.isError, true);
+      assert.match(badBase64Audio.content[0].text, /Invalid base64 encoding/i);
+
+      const dataDirAudioDenied = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          audioPaths: [blockedSiblingAudio],
+          prompt: 'read dataDir audio',
+        },
+      });
+      assert.equal(dataDirAudioDenied.isError, true);
+      assert.match(dataDirAudioDenied.content[0].text, /Access denied/i);
+
+      // Session history must NOT satisfy audio current-turn requirement if current turn is system-only
+      await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          sessionId: 'audio-sess-check',
+          prompt: 'initial turn',
+        },
+      });
+      const systemTurnWithAudio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-6.3-astra',
+          sessionId: 'audio-sess-check',
+          messages: [{ role: 'system', content: 'system override only' }],
+          audioPaths: [wavFile],
+        },
+      });
+      assert.equal(systemTurnWithAudio.isError, true);
+      assert.match(systemTurnWithAudio.content[0].text, /requires at least one user message or prompt in the current call/i);
+
+      // Gemini Native supports flac/wav + data:audio/x-m4a alias normalized to audio/mp4 (+ mixed image + audio)
+      await client.callTool({
+        name: 'app_upsert_model',
+        arguments: {
+          providerId: gemId,
+          model: {
+            id: 'gemini-custom',
+            enabled: true,
+            modalities: ['text', 'vision', 'audio', 'reasoning'],
+            reasoningEffort: 'low',
+          },
+        },
+      });
+      const gemAudioRes = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: gemId,
+          model: 'gemini-custom',
+          imagePaths: [pngFile],
+          audioPaths: [flacFile, 'data:audio/x-m4a;base64,AAAA'],
+          prompt: 'listen native audio',
+        },
+      });
+      assert.equal(gemAudioRes.isError, undefined, JSON.stringify(gemAudioRes));
+      assert.ok(gemAudioRes.content[0].text.includes('· audio: 2'));
+      assert.ok(
+        gemAudioRes.content[0].text.includes('inline=[image/png:8,audio/flac:8,audio/mp4:3]'),
+        `Unexpected Gemini audio output: ${gemAudioRes.content[0].text}`,
+      );
+
+      // list_extra_models({ modality: 'audio' }) filters accurately
+      const audioFilteredList = await client.callTool({
+        name: 'list_extra_models',
+        arguments: { modality: 'audio' },
+      });
+      assert.equal(audioFilteredList.isError, undefined);
+      assert.ok(audioFilteredList.content[0].text.includes('gpt-6.3-astra'));
+      assert.ok(audioFilteredList.content[0].text.includes('gemini-custom'));
+      assert.ok(!audioFilteredList.content[0].text.includes('gpt-4o-mini'));
+
+      // Anthropic protocol rejects audioPaths with protocol-specific error even BEFORE audio modality chip is set
+      const antCountBeforeAudio = mock.counts.anthropic;
+      const antAudioRejected = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: antId,
+          model: 'claude-sonnet',
+          audioPaths: [wavFile],
+          prompt: 'listen claude',
+        },
+      });
+      assert.equal(antAudioRejected.isError, true);
+      assert.match(antAudioRejected.content[0].text, /Anthropic protocol does not currently support audioPaths/i);
+      assert.equal(mock.counts.anthropic, antCountBeforeAudio);
+
+      // Image generation endpoints reject audioPaths with endpoint error even without audio modality chip
+      const imgGenAudioRejected = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'gpt-image-2.6',
+          audioPaths: [wavFile],
+          prompt: 'paint sound',
+        },
+      });
+      assert.equal(imgGenAudioRejected.isError, true);
+      assert.match(imgGenAudioRejected.content[0].text, /audioPaths cannot be used with image generation endpoints/i);
+
+      // Non-image-gen custom model tagged [text, audio] with upstream reroute error must NOT fallback to /images/generations
+      await client.callTool({
+        name: 'app_upsert_model',
+        arguments: {
+          providerId: openaiId,
+          model: {
+            id: 'custom-image-reroute',
+            enabled: true,
+            modalities: ['text', 'audio'],
+          },
+        },
+      });
+      const noRerouteAudio = await client.callTool({
+        name: 'call_extra_model',
+        arguments: {
+          provider: openaiId,
+          model: 'custom-image-reroute',
+          audioPaths: [wavFile],
+          prompt: 'do not drop audio',
+        },
+      });
+      assert.equal(noRerouteAudio.isError, true);
+      assert.match(noRerouteAudio.content[0].text, /HTTP 400:/i);
+    } finally {
+      await fs.rm(audioWorkDir, { recursive: true, force: true });
+    }
   } finally {
     await client.close();
     await mock.close();

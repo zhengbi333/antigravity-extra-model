@@ -307,6 +307,7 @@ const ZH: UiStrings = {
   modalities: {
     text: { label: '文本', title: '文本对话与代码生成' },
     vision: { label: '视觉', title: '支持识图（可向模型传入本地图片）' },
+    audio: { label: '音频', title: '支持音频识别（可向模型传入本地音频文件）' },
     reasoning: { label: '推理', title: '支持深度思考 / 可配置推理档位' },
     tools: { label: '工具', title: '支持 Function Calling 能力标注' },
     long_context: { label: '长文本', title: '128K+ 长上下文' },
@@ -482,6 +483,7 @@ const EN: UiStrings = {
   modalities: {
     text: { label: 'Text', title: 'Text generation & coding' },
     vision: { label: 'Vision', title: 'Image / multimodal input' },
+    audio: { label: 'Audio', title: 'Audio recognition input (pass local audio files)' },
     reasoning: { label: 'Reasoning', title: 'Extended thinking / configurable effort tiers' },
     tools: { label: 'Tools', title: 'Function calling capability tag' },
     long_context: { label: 'Long Ctx', title: '128K+ context window' },

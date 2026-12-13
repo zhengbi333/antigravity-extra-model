@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
@@ -25,6 +26,9 @@ import {
 } from './store.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
+const MAX_MEDIA_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_MEDIA_ATTACHMENTS = 10;
 const MAX_ATTACHED_FILES = 10;
 const MAX_ATTACHED_FILE_BYTES = 256 * 1024;
 const MAX_ATTACHED_TOTAL_BYTES = 512 * 1024;
@@ -167,6 +171,120 @@ function parseFilePathSpec(rawSpec: string): {
   };
 }
 
+async function normalizeBlockedDir(blockedDataDir?: string): Promise<string | undefined> {
+  if (!blockedDataDir) return undefined;
+  try {
+    return await fs.realpath(blockedDataDir);
+  } catch {
+    return path.resolve(blockedDataDir);
+  }
+}
+
+async function readSafeLocalFileBuffer(
+  rawPath: string,
+  options: {
+    kindLabel: string;
+    blockedDataDir?: string;
+    resolvedBlockedDir?: string;
+    allowedDataSubdir?: string;
+    allowedRawDataSubdir?: string;
+    maxBytes: number;
+    maxBytesError: (baseName: string, resolvedPath: string, size: number) => string;
+    remainingBudget?: number;
+    budgetError?: string;
+  },
+): Promise<{
+  resolvedPath: string;
+  realFilePath: string;
+  baseName: string;
+  buf: Buffer;
+}> {
+  const resolvedPath = path.resolve(rawPath);
+  let realFilePath = resolvedPath;
+  try {
+    realFilePath = await fs.realpath(resolvedPath);
+  } catch {
+    throw new Error(`${options.kindLabel} file not found: ${resolvedPath}`);
+  }
+
+  if (options.resolvedBlockedDir) {
+    const insideBlocked =
+      isPathInsideDir(realFilePath, options.resolvedBlockedDir) ||
+      (options.blockedDataDir && isPathInsideDir(resolvedPath, options.blockedDataDir));
+    if (insideBlocked) {
+      const realAllowed =
+        options.allowedDataSubdir && isPathInsideDir(realFilePath, options.allowedDataSubdir);
+      const rawAllowed =
+        (options.allowedRawDataSubdir && isPathInsideDir(resolvedPath, options.allowedRawDataSubdir)) ||
+        (options.allowedDataSubdir && isPathInsideDir(resolvedPath, options.allowedDataSubdir));
+      if (!(realAllowed && rawAllowed)) {
+        throw new Error(`Access denied: cannot attach files from Extra Model plugin data directory.`);
+      }
+    }
+  }
+
+  const baseName = path.basename(realFilePath);
+  if (BLOCKED_SECRET_BASENAME_PATTERNS.some((re) => re.test(baseName))) {
+    throw new Error(
+      `Access denied: "${baseName}" looks like a secret/credential file and cannot be attached.`,
+    );
+  }
+
+  // Check regular-file type before open() so POSIX FIFOs/pipes cannot block.
+  const preStat = await fs.stat(realFilePath);
+  if (!preStat.isFile()) {
+    throw new Error(`${options.kindLabel} path is not a regular file: ${resolvedPath}`);
+  }
+  if (preStat.size > options.maxBytes) {
+    throw new Error(options.maxBytesError(baseName, resolvedPath, preStat.size));
+  }
+  if (options.remainingBudget !== undefined && preStat.size > options.remainingBudget) {
+    throw new Error(options.budgetError ?? 'Total attached media size exceeds limit.');
+  }
+
+  const effectiveMax =
+    options.remainingBudget !== undefined
+      ? Math.min(options.maxBytes, Math.max(0, options.remainingBudget))
+      : options.maxBytes;
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(realFilePath, openFlags);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error(`${options.kindLabel} path is not a regular file: ${resolvedPath}`);
+    }
+    if (stat.size > options.maxBytes) {
+      throw new Error(options.maxBytesError(baseName, resolvedPath, stat.size));
+    }
+    if (options.remainingBudget !== undefined && stat.size > options.remainingBudget) {
+      throw new Error(options.budgetError ?? 'Total attached media size exceeds limit.');
+    }
+
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, totalRead);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+      if (totalRead > options.maxBytes) {
+        throw new Error(options.maxBytesError(baseName, resolvedPath, totalRead));
+      }
+      if (options.remainingBudget !== undefined && totalRead > options.remainingBudget) {
+        throw new Error(options.budgetError ?? 'Total attached media size exceeds limit.');
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    if (totalRead > effectiveMax) {
+      throw new Error(options.budgetError ?? 'Total attached media size exceeds limit.');
+    }
+    const buf = totalRead === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, totalRead);
+    return { resolvedPath, realFilePath, baseName, buf };
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Reads local text files directly on the MCP server (zero-copy: file contents are sent
  * straight to the configured external model without passing through Antigravity's LLM tokens).
@@ -183,15 +301,7 @@ export async function formatAttachedFilesContext(
     throw new Error(`At most ${MAX_ATTACHED_FILES} filePaths may be attached in a single call.`);
   }
 
-  let resolvedBlockedDir: string | undefined;
-  if (blockedDataDir) {
-    try {
-      resolvedBlockedDir = await fs.realpath(blockedDataDir);
-    } catch {
-      resolvedBlockedDir = path.resolve(blockedDataDir);
-    }
-  }
-
+  const resolvedBlockedDir = await normalizeBlockedDir(blockedDataDir);
   const sections: string[] = [];
   let totalBytes = 0;
 
@@ -199,38 +309,14 @@ export async function formatAttachedFilesContext(
     const { filePath, startLine, endLine } = parseFilePathSpec(raw);
     if (!filePath) continue;
 
-    const resolvedPath = path.resolve(filePath);
-    let realFilePath = resolvedPath;
-    try {
-      realFilePath = await fs.realpath(resolvedPath);
-    } catch {
-      throw new Error(`Attached file not found: ${resolvedPath}`);
-    }
-
-    if (
-      resolvedBlockedDir &&
-      (isPathInsideDir(realFilePath, resolvedBlockedDir) ||
-        (blockedDataDir && isPathInsideDir(resolvedPath, blockedDataDir)))
-    ) {
-      throw new Error(`Access denied: cannot attach files from Extra Model plugin data directory.`);
-    }
-
-    const baseName = path.basename(realFilePath);
-    if (BLOCKED_SECRET_BASENAME_PATTERNS.some((re) => re.test(baseName))) {
-      throw new Error(`Access denied: "${baseName}" looks like a secret/credential file and cannot be attached.`);
-    }
-
-    const stat = await fs.stat(realFilePath);
-    if (!stat.isFile()) {
-      throw new Error(`Attached path is not a regular file: ${resolvedPath}`);
-    }
-    if (stat.size > MAX_ATTACHED_FILE_BYTES) {
-      throw new Error(
-        `Attached file "${baseName}" (${stat.size} bytes) exceeds ${MAX_ATTACHED_FILE_BYTES} byte limit. Use #L<start>-L<end> or split into smaller slices.`,
-      );
-    }
-
-    const buf = await fs.readFile(realFilePath);
+    const { resolvedPath, baseName, buf } = await readSafeLocalFileBuffer(filePath, {
+      kindLabel: 'Attached',
+      blockedDataDir,
+      resolvedBlockedDir,
+      maxBytes: MAX_ATTACHED_FILE_BYTES,
+      maxBytesError: (name, _p, size) =>
+        `Attached file "${name}" (${size} bytes) exceeds ${MAX_ATTACHED_FILE_BYTES} byte limit. Use #L<start>-L<end> or split into smaller slices.`,
+    });
     const probeLen = Math.min(buf.length, 8192);
     for (let i = 0; i < probeLen; i += 1) {
       if (buf[i] === 0) {
@@ -267,7 +353,7 @@ export async function formatAttachedFilesContext(
   };
 }
 
-const IMAGE_MIME_BY_EXT: Record<string, string> = {
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -275,9 +361,86 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.gif': 'image/gif',
 };
 
-interface ResolvedImage {
+const IMAGE_MIME_ALIASES: Readonly<Record<string, string>> = {
+  'image/png': 'image/png',
+  'image/jpeg': 'image/jpeg',
+  'image/jpg': 'image/jpeg',
+  'image/webp': 'image/webp',
+  'image/gif': 'image/gif',
+};
+
+const OPENAI_AUDIO_FORMAT_BY_MIME: Readonly<Record<string, 'wav' | 'mp3'>> = {
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/vnd.wave': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+};
+
+const OPENAI_AUDIO_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+};
+
+const OPENAI_AUDIO_MIME_ALIASES: Readonly<Record<string, string>> = {
+  'audio/wav': 'audio/wav',
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/vnd.wave': 'audio/wav',
+  'audio/mpeg': 'audio/mpeg',
+  'audio/mp3': 'audio/mpeg',
+};
+
+const GEMINI_AUDIO_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ...OPENAI_AUDIO_MIME_BY_EXT,
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.webm': 'audio/webm',
+  '.m4a': 'audio/mp4',
+};
+
+const GEMINI_AUDIO_MIME_ALIASES: Readonly<Record<string, string>> = {
+  ...OPENAI_AUDIO_MIME_ALIASES,
+  'audio/ogg': 'audio/ogg',
+  'audio/vorbis': 'audio/ogg',
+  'audio/flac': 'audio/flac',
+  'audio/x-flac': 'audio/flac',
+  'audio/aac': 'audio/aac',
+  'audio/aiff': 'audio/aiff',
+  'audio/x-aiff': 'audio/aiff',
+  'audio/webm': 'audio/webm',
+  'audio/mp4': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  'audio/x-m4a': 'audio/mp4',
+};
+
+interface ResolvedMedia {
   mimeType: string;
   base64: string;
+  byteLength: number;
+}
+
+type ResolvedImage = ResolvedMedia;
+
+interface ResolvedAudio extends ResolvedMedia {
+  format?: 'wav' | 'mp3';
+}
+
+interface MediaResolveOptions {
+  kindLabel: 'Image' | 'Audio';
+  mimeByExt: Readonly<Record<string, string>>;
+  mimeAliases: Readonly<Record<string, string>>;
+  maxBytes: number;
+  maxBytesLabel: string;
+  blockedDataDir?: string;
+  allowGeneratedImagesSubdir?: boolean;
+  budget: { remainingBytes: number };
+  unsupportedExtError: (ext: string) => string;
+  unsupportedMimeError: (mime: string) => string;
 }
 
 /**
@@ -680,41 +843,167 @@ export async function testProviderConnection(
   }
 }
 
-async function resolveImages(imagePaths?: string[]): Promise<ResolvedImage[]> {
-  if (!imagePaths || imagePaths.length === 0) return [];
-  const results: ResolvedImage[] = [];
+async function resolveMedia(
+  paths: string[] | undefined,
+  options: MediaResolveOptions,
+): Promise<ResolvedMedia[]> {
+  if (!paths || paths.length === 0) return [];
+  const resolvedBlockedDir = await normalizeBlockedDir(options.blockedDataDir);
+  const allowedDataSubdir =
+    options.allowGeneratedImagesSubdir && resolvedBlockedDir
+      ? path.join(resolvedBlockedDir, 'generated-images')
+      : undefined;
+  const allowedRawDataSubdir =
+    options.allowGeneratedImagesSubdir && options.blockedDataDir
+      ? path.join(path.resolve(options.blockedDataDir), 'generated-images')
+      : undefined;
+  const results: ResolvedMedia[] = [];
 
-  for (const item of imagePaths) {
+  for (const item of paths) {
     const trimmed = item.trim();
     if (!trimmed) continue;
 
-    if (trimmed.startsWith('data:image/')) {
-      const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(trimmed);
-      if (!match) {
-        throw new Error('Invalid base64 data URL for image');
+    if (trimmed.startsWith('data:')) {
+      const effectiveLimit = Math.min(options.maxBytes, options.budget.remainingBytes);
+      const maxEncodedLen = 4 * Math.ceil(Math.max(0, effectiveLimit) / 3);
+      if (trimmed.length > maxEncodedLen + 4096) {
+        if (options.budget.remainingBytes < options.maxBytes) {
+          throw new Error('Total attached media size exceeds 20 MiB limit.');
+        }
+        throw new Error(`${options.kindLabel} data URL exceeds ${options.maxBytesLabel} limit.`);
       }
-      results.push({ mimeType: match[1], base64: match[2] });
+      const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)(?:;[a-z0-9.+-]+=[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+        trimmed,
+      );
+      if (!match) {
+        throw new Error(`Invalid base64 data URL for ${options.kindLabel.toLowerCase()}.`);
+      }
+      const rawMime = match[1].toLowerCase();
+      const canonicalMime = options.mimeAliases[rawMime];
+      if (!canonicalMime) {
+        throw new Error(options.unsupportedMimeError(rawMime));
+      }
+      const compactB64 = match[2].replace(/\s+/g, '');
+      if (compactB64.length > maxEncodedLen) {
+        if (options.budget.remainingBytes < options.maxBytes) {
+          throw new Error('Total attached media size exceeds 20 MiB limit.');
+        }
+        throw new Error(`${options.kindLabel} data URL exceeds ${options.maxBytesLabel} limit.`);
+      }
+      if (compactB64.length === 0 || compactB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compactB64)) {
+        throw new Error(`Invalid base64 encoding for ${options.kindLabel.toLowerCase()}.`);
+      }
+      const buf = Buffer.from(compactB64, 'base64');
+      if (buf.length === 0 || buf.toString('base64') !== compactB64) {
+        throw new Error(`Invalid base64 encoding for ${options.kindLabel.toLowerCase()}.`);
+      }
+      if (buf.length > options.maxBytes) {
+        throw new Error(`${options.kindLabel} data URL exceeds ${options.maxBytesLabel} limit.`);
+      }
+      if (buf.length > options.budget.remainingBytes) {
+        throw new Error('Total attached media size exceeds 20 MiB limit.');
+      }
+      options.budget.remainingBytes -= buf.length;
+      results.push({ mimeType: canonicalMime, base64: compactB64, byteLength: buf.length });
       continue;
     }
 
-    const resolvedPath = path.resolve(trimmed);
-    const ext = path.extname(resolvedPath).toLowerCase();
-    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    const ext = path.extname(trimmed).toLowerCase();
+    const mimeType = options.mimeByExt[ext];
     if (!mimeType) {
-      throw new Error(`Unsupported image extension "${ext}". Supported: png, jpg, jpeg, webp, gif.`);
+      throw new Error(options.unsupportedExtError(ext));
     }
-    const stat = await fs.stat(resolvedPath);
-    if (!stat.isFile()) {
-      throw new Error(`Image path is not a file: ${resolvedPath}`);
+
+    const { resolvedPath, realFilePath, buf } = await readSafeLocalFileBuffer(trimmed, {
+      kindLabel: options.kindLabel,
+      blockedDataDir: options.blockedDataDir,
+      resolvedBlockedDir,
+      allowedDataSubdir,
+      allowedRawDataSubdir,
+      maxBytes: options.maxBytes,
+      maxBytesError: (_name, filePath) =>
+        `${options.kindLabel} "${filePath}" exceeds ${options.maxBytesLabel} limit.`,
+      remainingBudget: options.budget.remainingBytes,
+      budgetError: 'Total attached media size exceeds 20 MiB limit.',
+    });
+    const realExt = path.extname(realFilePath).toLowerCase();
+    const realMimeType = options.mimeByExt[realExt];
+    if (!realMimeType) {
+      throw new Error(options.unsupportedExtError(realExt || ext));
     }
-    if (stat.size > MAX_IMAGE_BYTES) {
-      throw new Error(`Image "${resolvedPath}" exceeds 10 MiB limit`);
+    if (buf.length === 0) {
+      throw new Error(`${options.kindLabel} file "${resolvedPath}" is empty.`);
     }
-    const buf = await fs.readFile(resolvedPath);
-    results.push({ mimeType, base64: buf.toString('base64') });
+    options.budget.remainingBytes -= buf.length;
+    results.push({ mimeType: realMimeType, base64: buf.toString('base64'), byteLength: buf.length });
   }
 
   return results;
+}
+
+async function resolveImages(
+  imagePaths?: string[],
+  blockedDataDir?: string,
+  budget: { remainingBytes: number } = { remainingBytes: MAX_MEDIA_TOTAL_BYTES },
+): Promise<ResolvedImage[]> {
+  return await resolveMedia(imagePaths, {
+    kindLabel: 'Image',
+    mimeByExt: IMAGE_MIME_BY_EXT,
+    mimeAliases: IMAGE_MIME_ALIASES,
+    maxBytes: MAX_IMAGE_BYTES,
+    maxBytesLabel: '10 MiB',
+    blockedDataDir,
+    allowGeneratedImagesSubdir: true,
+    budget,
+    unsupportedExtError: (ext) =>
+      `Unsupported image extension "${ext}". Supported: png, jpg, jpeg, webp, gif.`,
+    unsupportedMimeError: (mime) =>
+      `Unsupported image MIME type "${mime}". Supported: image/png, image/jpeg, image/webp, image/gif.`,
+  });
+}
+
+async function resolveAudios(
+  audioPaths: string[] | undefined,
+  protocol: ProtocolType,
+  blockedDataDir?: string,
+  budget: { remainingBytes: number } = { remainingBytes: MAX_MEDIA_TOTAL_BYTES },
+): Promise<ResolvedAudio[]> {
+  if (protocol === 'anthropic') {
+    throw new Error('The Anthropic protocol does not currently support audioPaths.');
+  }
+
+  const isOpenAI = protocol === 'openai';
+  const items = await resolveMedia(audioPaths, {
+    kindLabel: 'Audio',
+    mimeByExt: isOpenAI ? OPENAI_AUDIO_MIME_BY_EXT : GEMINI_AUDIO_MIME_BY_EXT,
+    mimeAliases: isOpenAI ? OPENAI_AUDIO_MIME_ALIASES : GEMINI_AUDIO_MIME_ALIASES,
+    maxBytes: MAX_AUDIO_BYTES,
+    maxBytesLabel: '15 MiB',
+    blockedDataDir,
+    allowGeneratedImagesSubdir: false,
+    budget,
+    unsupportedExtError: (ext) =>
+      isOpenAI
+        ? `Unsupported audio format "${ext}" for OpenAI Chat Completions. Supported formats: wav, mp3 (Gemini Native also supports ogg, flac, aac, m4a, webm, aiff).`
+        : `Unsupported audio format "${ext}". Supported for Gemini Native: wav, mp3, ogg, flac, aac, m4a, webm, aiff.`,
+    unsupportedMimeError: (mime) =>
+      isOpenAI
+        ? `Unsupported audio MIME type "${mime}" for OpenAI Chat Completions. Supported formats: wav, mp3.`
+        : `Unsupported audio MIME type "${mime}" for Gemini Native audio input.`,
+  });
+
+  if (!isOpenAI) return items;
+  return items.map((item) => ({
+    ...item,
+    format: OPENAI_AUDIO_FORMAT_BY_MIME[item.mimeType],
+  }));
+}
+
+function findLastUserIndex(list: readonly ChatMessage[]): number {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i].role === 'user') return i;
+  }
+  return -1;
 }
 
 function normalizeMessages(params: CallExtraModelParams): ChatMessage[] {
@@ -1013,20 +1302,52 @@ export async function invokeExtraModel(
   const apiKey = resolveProviderApiKey(provider);
   const headers = buildAuthHeaders(provider.protocol, apiKey);
   const messages = normalizeMessages(params);
-  const images = await resolveImages(params.imagePaths);
-  const stream = params.stream !== false;
-  const callTimeoutMs = normalizeTimeoutSeconds(params.timeoutSeconds) * 1000;
-  const outputDir = params.imageOutputDir?.trim() || path.join(resolveDefaultDataDir(), 'generated-images');
-  const startedAt = Date.now();
-
-  if (provider.protocol === 'openai') {
-    const preferImageEndpoint = Boolean(
+  const hasAudioInputs = Boolean(params.audioPaths?.some((p) => p.trim().length > 0));
+  const hasImageInputs = Boolean(params.imagePaths?.some((p) => p.trim().length > 0));
+  const preferImageEndpoint =
+    provider.protocol === 'openai' &&
+    Boolean(
       params.allowImageGenEndpoint ||
         isDedicatedImageGenModelId(modelId) ||
         params.imageSize ||
         params.imageQuality ||
         params.imageCount,
     );
+
+  if (hasAudioInputs) {
+    if (preferImageEndpoint) {
+      throw new Error('audioPaths cannot be used with image generation endpoints.');
+    }
+    if (provider.protocol === 'anthropic') {
+      throw new Error('The Anthropic protocol does not currently support audioPaths.');
+    }
+    if (findLastUserIndex(messages) < 0) {
+      throw new Error('audioPaths requires at least one user message or prompt.');
+    }
+  }
+  if (hasImageInputs && !preferImageEndpoint && findLastUserIndex(messages) < 0) {
+    throw new Error('imagePaths requires at least one user message or prompt.');
+  }
+
+  const mediaCount =
+    (params.imagePaths?.filter((p) => p.trim().length > 0).length ?? 0) +
+    (params.audioPaths?.filter((p) => p.trim().length > 0).length ?? 0);
+  if (mediaCount > MAX_MEDIA_ATTACHMENTS) {
+    throw new Error(`At most ${MAX_MEDIA_ATTACHMENTS} image/audio attachments may be attached in a single call.`);
+  }
+
+  const mediaBudget = { remainingBytes: MAX_MEDIA_TOTAL_BYTES };
+  const images = await resolveImages(params.imagePaths, params.blockedDataDir, mediaBudget);
+  const audios = hasAudioInputs
+    ? await resolveAudios(params.audioPaths, provider.protocol, params.blockedDataDir, mediaBudget)
+    : [];
+
+  const stream = params.stream !== false;
+  const callTimeoutMs = normalizeTimeoutSeconds(params.timeoutSeconds) * 1000;
+  const outputDir = params.imageOutputDir?.trim() || path.join(resolveDefaultDataDir(), 'generated-images');
+  const startedAt = Date.now();
+
+  if (provider.protocol === 'openai') {
     if (preferImageEndpoint) {
       return await invokeOpenAIImageEndpoint(
         provider,
@@ -1053,8 +1374,7 @@ export async function invokeExtraModel(
       isClaudeModelId(modelId) && !unsupportedOpenAICacheControlTargets.has(targetKey),
     );
 
-    const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
-    const attachIdx = lastUserIdx >= 0 ? messages.length - 1 - lastUserIdx : -1;
+    const attachIdx = findLastUserIndex(messages);
 
     const buildOpenAIBody = () => {
       const payloadMessages: Array<Record<string, unknown>> = [];
@@ -1068,12 +1388,13 @@ export async function invokeExtraModel(
         });
       }
 
+      const hasAttachments = images.length > 0 || audios.length > 0;
       messages.forEach((msg, idx) => {
         const isBreakpoint =
           useOpenAICacheControl &&
           msg.role !== 'system' &&
           (idx === messages.length - 1 || (messages.length >= 3 && idx === messages.length - 3));
-        if (idx === attachIdx && images.length > 0) {
+        if (idx === attachIdx && hasAttachments) {
           const textPart: Record<string, unknown> = { type: 'text', text: msg.content };
           if (isBreakpoint) textPart.cache_control = { type: 'ephemeral' };
           const parts: Array<Record<string, unknown>> = [textPart];
@@ -1081,6 +1402,12 @@ export async function invokeExtraModel(
             parts.push({
               type: 'image_url',
               image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+            });
+          }
+          for (const audio of audios) {
+            parts.push({
+              type: 'input_audio',
+              input_audio: { data: audio.base64, format: audio.format },
             });
           }
           payloadMessages.push({ role: msg.role, content: parts });
@@ -1208,7 +1535,7 @@ export async function invokeExtraModel(
           apiKey,
         );
         if (res.ok) return parseOpenAIJsonResult(res.data);
-        if (shouldFallbackToImageEndpoint(res.status, res.rawText)) {
+        if (audios.length === 0 && shouldFallbackToImageEndpoint(res.status, res.rawText)) {
           return await invokeOpenAIImageEndpoint(
             provider,
             modelId,
@@ -1308,7 +1635,7 @@ export async function invokeExtraModel(
       if (res.ok) {
         return res.mode === 'json' ? streamRun.finalize(res.data) : streamRun.finalize();
       }
-      if (shouldFallbackToImageEndpoint(res.status, res.rawText)) {
+      if (audios.length === 0 && shouldFallbackToImageEndpoint(res.status, res.rawText)) {
         return await invokeOpenAIImageEndpoint(
           provider,
           modelId,
@@ -1345,8 +1672,7 @@ export async function invokeExtraModel(
       );
     }
 
-    const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
-    const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
+    const attachIdx = findLastUserIndex(nonSystem);
     const targetKey = `${provider.id}::${modelId}`;
     let useCacheControl = !unsupportedAnthropicCacheControlTargets.has(targetKey);
     let useBetaHeader = useCacheControl && !unsupportedAnthropicBetaTargets.has(targetKey);
@@ -1639,14 +1965,13 @@ export async function invokeExtraModel(
     );
   }
 
-  const lastUserIdx = [...nonSystem].reverse().findIndex((m) => m.role === 'user');
-  const attachIdx = lastUserIdx >= 0 ? nonSystem.length - 1 - lastUserIdx : -1;
+  const attachIdx = findLastUserIndex(nonSystem);
 
   const contents = nonSystem.map((msg, idx) => {
     const parts: Array<Record<string, unknown>> = [{ text: msg.content }];
-    if (idx === attachIdx && images.length > 0) {
-      for (const img of images) {
-        parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } });
+    if (idx === attachIdx && (images.length > 0 || audios.length > 0)) {
+      for (const media of [...images, ...audios]) {
+        parts.push({ inlineData: { mimeType: media.mimeType, data: media.base64 } });
       }
     }
     return {

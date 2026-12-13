@@ -98,22 +98,37 @@ export function isDedicatedImageGenModelId(modelId: string): boolean {
 /**
  * Heuristically infers likely model modalities from a model ID during auto-discovery.
  */
-export function inferModalitiesFromModelId(modelId: string): ModalityType[] {
+export function inferModalitiesFromModelId(
+  modelId: string,
+  protocol?: ProtocolType,
+): ModalityType[] {
   const id = modelId.toLowerCase();
   const modalities = new Set<ModalityType>();
 
-  if (isDedicatedImageGenModelId(id)) {
+  if (protocol !== 'anthropic' && isDedicatedImageGenModelId(id)) {
     modalities.add('image_gen');
     return Array.from(modalities);
   }
 
   modalities.add('text');
 
+  const isExcludedAudioVariant =
+    /(?:^|[-_/])(?:tts|transcribe|transcription|whisper|realtime|embedding|image|imagen|live|native-audio)(?:$|[-_/])/.test(
+      id,
+    );
+  const isOpenAIAudioOnly = /(?:^|[/_-])gpt-(?:4o-(?:mini-)?)?audio(?:$|[-_/])/.test(id);
+  const isOpenAIAudioChat =
+    isOpenAIAudioOnly || /(?:^|[/_-])gpt-6\.3-astra(?:$|[-_/])/.test(id);
+  const isGeminiAudioChat =
+    /(?:^|[/_-])gemini-(?:2|3|4)(?:\.\d+)?(?:$|[-_/])/.test(id);
+  const isQwenAudioChat =
+    /(?:^|[/_-])qwen(?:-?\d+(?:\.\d+)?)?-(?:omni|audio)(?:$|[-_/])/.test(id);
+
   if (
     id.includes('vision') ||
     id.includes('-vl') ||
     id.includes('vl-') ||
-    id.includes('gpt-4o') ||
+    (id.includes('gpt-4o') && !isOpenAIAudioOnly) ||
     id.includes('gpt-4.1') ||
     id.includes('gpt-4.5') ||
     id.includes('gpt-5') ||
@@ -129,6 +144,14 @@ export function inferModalitiesFromModelId(modelId: string): ModalityType[] {
     id.includes('qvq')
   ) {
     modalities.add('vision');
+  }
+
+  if (
+    protocol !== 'anthropic' &&
+    !isExcludedAudioVariant &&
+    (isOpenAIAudioChat || isGeminiAudioChat || isQwenAudioChat)
+  ) {
+    modalities.add('audio');
   }
 
   if (

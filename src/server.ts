@@ -258,7 +258,7 @@ async function main(): Promise<void> {
     {
       title: 'List Extra Models',
       description:
-        'List configured third-party model providers and their enabled models, including each model ID, protocol, sanitized base URL, and configured capabilities/modalities (text, vision, reasoning, tools, long_context, image_gen). Never returns API keys.',
+        'List configured third-party model providers and their enabled models, including each model ID, protocol, sanitized base URL, and configured capabilities/modalities (text, vision, audio, reasoning, tools, long_context, image_gen). Never returns API keys.',
       inputSchema: {
         modality: MODALITY_ENUM.optional().describe('Optional filter to only include models supporting this modality'),
         provider: z.string().optional().describe('Optional provider ID or name filter'),
@@ -382,7 +382,7 @@ async function main(): Promise<void> {
           .max(128)
           .optional()
           .describe(
-            'Optional in-memory multi-turn session ID (scoped to provider + model). Reusing the same sessionId preserves conversation history and identical prompt prefixes for upstream prompt caching.',
+            'Optional in-memory multi-turn session ID (scoped to provider + model). Reusing the same sessionId preserves text conversation history and identical prompt prefixes for upstream prompt caching. Media attachments (imagePaths/audioPaths) are request-scoped and should be re-passed if a follow-up turn needs them again.',
           ),
         resetSession: z
           .boolean()
@@ -398,6 +398,12 @@ async function main(): Promise<void> {
           .array(z.string())
           .optional()
           .describe('Optional local image file paths (for vision models or image_gen editing via /images/edits)'),
+        audioPaths: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Optional local audio file paths or base64 data URLs (request-scoped, for audio-capable models; OpenAI Chat Completions supports wav/mp3; Gemini Native accepts wav/mp3/ogg/flac/aac/m4a/webm/aiff depending on upstream model codec support)',
+          ),
         imageSize: z
           .string()
           .optional()
@@ -460,15 +466,44 @@ async function main(): Promise<void> {
           `Model "${modelCfg.id}" under "${provider.name}" is currently disabled. Enable it in Extra Model settings before calling.`,
         );
       }
-      if (
-        args.imagePaths &&
-        args.imagePaths.length > 0 &&
-        !modelCfg.modalities.includes('vision') &&
-        !modelCfg.modalities.includes('image_gen')
-      ) {
-        return errorResult(
-          `Model "${modelCfg.id}" does not have the "vision" or "image_gen" modality enabled in Extra Model settings.`,
-        );
+      const isImageGenRequest =
+        provider.protocol === 'openai' &&
+        (isDedicatedImageGenModelId(modelCfg.id) ||
+          (modelCfg.modalities.includes('image_gen') && !modelCfg.modalities.includes('text')) ||
+          Boolean(args.imageSize || args.imageQuality || args.imageCount));
+
+      const imageCountArg = args.imagePaths?.filter((p) => p.trim().length > 0).length ?? 0;
+      const audioCount = args.audioPaths?.filter((p) => p.trim().length > 0).length ?? 0;
+      const hasCurrentUserTurn =
+        Boolean(args.prompt?.trim()) ||
+        args.messages?.some((m) => m.role === 'user' && Boolean(m.content.trim())) === true;
+
+      if (audioCount > 0) {
+        if (provider.protocol === 'openai' && isImageGenRequest) {
+          return errorResult('audioPaths cannot be used with image generation endpoints.');
+        }
+        if (provider.protocol === 'anthropic') {
+          return errorResult('The Anthropic protocol does not currently support audioPaths.');
+        }
+        if (!modelCfg.modalities.includes('audio')) {
+          return errorResult(
+            `Model "${modelCfg.id}" does not have the "audio" modality enabled in Extra Model settings.`,
+          );
+        }
+        if (!hasCurrentUserTurn) {
+          return errorResult('audioPaths requires at least one user message or prompt in the current call.');
+        }
+      }
+
+      if (imageCountArg > 0) {
+        if (!modelCfg.modalities.includes('vision') && !modelCfg.modalities.includes('image_gen')) {
+          return errorResult(
+            `Model "${modelCfg.id}" does not have the "vision" or "image_gen" modality enabled in Extra Model settings.`,
+          );
+        }
+        if (!isImageGenRequest && !hasCurrentUserTurn) {
+          return errorResult('imagePaths requires at least one user message or prompt in the current call.');
+        }
       }
 
       let attachedFiles = { contextBlock: '', fileCount: 0, totalBytes: 0 };
@@ -564,10 +599,6 @@ async function main(): Promise<void> {
         typeof args.timeoutSeconds === 'number'
           ? normalizeTimeoutSeconds(args.timeoutSeconds)
           : data.requestTimeoutSeconds;
-      const isImageGenRequest =
-        isDedicatedImageGenModelId(modelCfg.id) ||
-        (modelCfg.modalities.includes('image_gen') && !modelCfg.modalities.includes('text')) ||
-        Boolean(args.imageSize || args.imageQuality || args.imageCount);
       const imageOutputDir = args.outputDir?.trim() || path.join(dataDir, 'generated-images');
 
       try {
@@ -576,6 +607,8 @@ async function main(): Promise<void> {
           messages: callMessages,
           systemPrompt: callSystemPrompt,
           imagePaths: args.imagePaths,
+          audioPaths: args.audioPaths,
+          blockedDataDir: dataDir,
           imageSize: args.imageSize,
           imageQuality: args.imageQuality,
           imageCount: args.imageCount,
@@ -637,11 +670,12 @@ async function main(): Promise<void> {
           result.generatedImages && result.generatedImages.length > 0
             ? ` · images: ${result.generatedImages.length}`
             : '';
+        const audioSegment = audioCount > 0 ? ` · audio: ${audioCount}` : '';
         const sessionSegment =
           cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
 
         const parts: string[] = [
-          `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${imagesSegment}${sessionSegment}]`,
+          `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${imagesSegment}${audioSegment}${sessionSegment}]`,
         ];
         if (result.reasoning) {
           parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);
@@ -1072,7 +1106,7 @@ async function main(): Promise<void> {
               id: remote.id,
               label: remote.label || remote.id,
               enabled: false, // New auto-fetched models default to disabled so user explicitly opts in.
-              modalities: inferModalitiesFromModelId(remote.id),
+              modalities: inferModalitiesFromModelId(remote.id, prov.protocol),
             });
           }
         }

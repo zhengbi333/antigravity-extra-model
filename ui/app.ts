@@ -89,6 +89,7 @@ const PRESETS: PresetTemplate[] = [
 const MODALITY_ORDER: readonly ModalityType[] = [
   'text',
   'vision',
+  'audio',
   'reasoning',
   'tools',
   'long_context',
@@ -104,7 +105,7 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.7.0' }, {});
+const app = new App({ name: 'Extra Model', version: '0.8.0' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';

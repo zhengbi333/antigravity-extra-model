@@ -891,6 +891,12 @@ body {
   color: #059669;
 }
 
+.modality-chip.mod-audio.active {
+  border-color: rgba(14, 165, 233, 0.45);
+  background: rgba(14, 165, 233, 0.13);
+  color: #0284c7;
+}
+
 .modality-chip.mod-tools.active {
   border-color: rgba(245, 158, 11, 0.45);
   background: rgba(245, 158, 11, 0.13);
@@ -903,6 +909,9 @@ body {
   }
   .modality-chip.mod-vision.active {
     color: #6ee7b7;
+  }
+  .modality-chip.mod-audio.active {
+    color: #38bdf8;
   }
   .modality-chip.mod-tools.active {
     color: #fcd34d;
