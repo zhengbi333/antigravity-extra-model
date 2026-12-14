@@ -60,6 +60,7 @@ export interface ProviderConfig {
   apiKey?: string;
   apiKeyEnv?: string;
   enabled: boolean;
+  sendStoreFalse?: boolean;
   notes?: string;
   models: ModelConfig[];
   lastFetchedAt?: string;
@@ -118,6 +119,7 @@ export interface AppProviderView {
   maskedApiKey: string;
   apiKeyEnv: string;
   enabled: boolean;
+  sendStoreFalse: boolean;
   notes: string;
   models: AppModelView[];
   lastFetchedAt?: string;

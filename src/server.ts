@@ -902,6 +902,7 @@ async function main(): Promise<void> {
         clearApiKey: z.boolean().optional(),
         apiKeyEnv: z.string().optional(),
         enabled: z.boolean().optional(),
+        sendStoreFalse: z.boolean().optional(),
         notes: z.string().optional(),
       },
       _meta: APP_ONLY_META,
@@ -936,6 +937,12 @@ async function main(): Promise<void> {
             apiKey: nextApiKey,
             apiKeyEnv: args.apiKeyEnv !== undefined ? args.apiKeyEnv.trim() : prev.apiKeyEnv ?? '',
             enabled: args.enabled ?? prev.enabled,
+            sendStoreFalse:
+              args.protocol === 'openai'
+                ? args.sendStoreFalse !== undefined
+                  ? args.sendStoreFalse
+                  : Boolean(prev.sendStoreFalse)
+                : false,
             notes: args.notes !== undefined ? args.notes.trim() : prev.notes ?? '',
             updatedAt: now,
           };
@@ -953,6 +960,7 @@ async function main(): Promise<void> {
           apiKey: args.apiKey?.trim() ?? '',
           apiKeyEnv: args.apiKeyEnv?.trim() ?? '',
           enabled: args.enabled !== false,
+          sendStoreFalse: args.protocol === 'openai' ? Boolean(args.sendStoreFalse) : false,
           notes: args.notes?.trim() ?? '',
           models: [],
           updatedAt: now,

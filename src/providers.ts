@@ -34,6 +34,7 @@ const MAX_ATTACHED_FILE_BYTES = 256 * 1024;
 const MAX_ATTACHED_TOTAL_BYTES = 512 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 const unsupportedCacheKeyTargets = new Set<string>();
+const unsupportedStoreTargets = new Set<string>();
 const unsupportedStreamOptionsTargets = new Set<string>();
 const unsupportedReasoningEffortTargets = new Set<string>();
 const unsupportedOpenAICacheControlTargets = new Set<string>();
@@ -1364,6 +1365,9 @@ export async function invokeExtraModel(
     const endpoint = buildEndpointUrl(provider.baseUrl, 'openai', '/chat/completions');
     const targetKey = `${provider.id}::${modelId}`;
     let useCacheKey = Boolean(params.cacheKey && !unsupportedCacheKeyTargets.has(targetKey));
+    let useStoreFalse = Boolean(
+      provider.sendStoreFalse && !isClaudeModelId(modelId) && !unsupportedStoreTargets.has(targetKey),
+    );
     let useStreamOptions = Boolean(stream && !unsupportedStreamOptionsTargets.has(targetKey));
     let useReasoningEffort = Boolean(
       params.reasoningEffort &&
@@ -1439,6 +1443,9 @@ export async function invokeExtraModel(
       if (useCacheKey && params.cacheKey) {
         body.prompt_cache_key = params.cacheKey;
       }
+      if (useStoreFalse) {
+        body.store = false;
+      }
       if (stream) {
         body.stream = true;
         if (useStreamOptions) {
@@ -1460,29 +1467,31 @@ export async function invokeExtraModel(
     const handleOpenAICompatFallback = (status: number, rawText: string): boolean => {
       if (status !== 400 && status !== 422) return false;
       let changed = false;
-      if (
-        useStreamOptions &&
-        /stream_options|include_usage|unknown|unrecognized|extra_forbidden|additional properties/i.test(
+      const isGenericSchemaRejection =
+        /unknown|unrecognized|unsupported|extra_forbidden|additional properties|unexpected|invalid|not allowed|not permitted/i.test(
           rawText,
-        )
-      ) {
+        );
+
+      // Pass 1: Field-scoped checks prevent an unrelated parameter rejection (e.g. store or
+      // stream_options) from collaterally blacklisting prompt_cache_key.
+      if (useStreamOptions && /\b(stream_options|include_usage)\b/i.test(rawText)) {
         unsupportedStreamOptionsTargets.add(targetKey);
         useStreamOptions = false;
         changed = true;
       }
-      if (
-        useCacheKey &&
-        /prompt_cache_key|unknown|unrecognized|extra_forbidden|additional properties/i.test(
-          rawText,
-        )
-      ) {
+      if (useCacheKey && /\bprompt_cache_key\b/i.test(rawText)) {
         unsupportedCacheKeyTargets.add(targetKey);
         useCacheKey = false;
         changed = true;
       }
+      if (useStoreFalse && isGenericSchemaRejection && /\bstore\b/i.test(rawText)) {
+        unsupportedStoreTargets.add(targetKey);
+        useStoreFalse = false;
+        changed = true;
+      }
       if (
         useOpenAICacheControl &&
-        /cache_control|content.*string|expected.*string|invalid.*content/i.test(rawText)
+        /\bcache_control\b|content.*string|expected.*string|invalid.*content/i.test(rawText)
       ) {
         unsupportedOpenAICacheControlTargets.add(targetKey);
         useOpenAICacheControl = false;
@@ -1490,13 +1499,35 @@ export async function invokeExtraModel(
       }
       if (
         useReasoningEffort &&
-        /reasoning_effort|adaptive thinking|output_config\.effort|thinking\b|unsupported.*reasoning/i.test(
+        /\breasoning_effort\b|adaptive thinking|output_config\.effort|\bthinking\b|unsupported.*reasoning/i.test(
           rawText,
         )
       ) {
         unsupportedReasoningEffortTargets.add(targetKey);
         useReasoningEffort = false;
         changed = true;
+      }
+
+      // Pass 2: If upstream returned a generic extra-field error without naming any field,
+      // strip optional parameters one at a time cleanly.
+      if (!changed && isGenericSchemaRejection) {
+        if (useStoreFalse) {
+          unsupportedStoreTargets.add(targetKey);
+          useStoreFalse = false;
+          changed = true;
+        } else if (useCacheKey) {
+          unsupportedCacheKeyTargets.add(targetKey);
+          useCacheKey = false;
+          changed = true;
+        } else if (useStreamOptions) {
+          unsupportedStreamOptionsTargets.add(targetKey);
+          useStreamOptions = false;
+          changed = true;
+        } else if (useReasoningEffort) {
+          unsupportedReasoningEffortTargets.add(targetKey);
+          useReasoningEffort = false;
+          changed = true;
+        }
       }
       return changed;
     };
@@ -1527,7 +1558,7 @@ export async function invokeExtraModel(
     };
 
     if (!stream) {
-      for (let attempt = 0; attempt < 5; attempt += 1) {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
         const res = await fetchJsonWithTimeout(
           endpoint,
           { method: 'POST', headers, body: JSON.stringify(buildOpenAIBody()) },
@@ -1629,7 +1660,7 @@ export async function invokeExtraModel(
       };
     };
 
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
       const streamRun = executeOpenAIStream();
       const res = await streamRun.run();
       if (res.ok) {

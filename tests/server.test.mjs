@@ -149,6 +149,16 @@ async function startMockUpstream() {
         res.end(JSON.stringify({ error: { message: 'Unsupported parameter: stream_options' } }));
         return;
       }
+      if (lastMsg === 'reject-unknown-stream-options' && payload.stream_options) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: stream_options' } }));
+        return;
+      }
+      if (lastMsg === 'reject-store' && payload.store !== undefined) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: store' } }));
+        return;
+      }
       if (lastMsg === 'require-adaptive-openai' && payload.reasoning_effort) {
         res.statusCode = 400;
         res.end(
@@ -187,7 +197,8 @@ async function startMockUpstream() {
         imageParts.length > 0 || audioParts.length > 0
           ? `:imgs=${imageParts.length}:audio=[${audioDesc}]`
           : '';
-      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:oaiCache=${hasOpenAICacheControl}${mediaSuffix}:${lastMsg}`;
+      const storeSuffix = payload.store === undefined ? '' : `:store=${String(payload.store)}`;
+      const contentText = `openai-ok:${payload.model}:${payload.reasoning_effort ?? 'unset'}:msgs=${payload.messages.length}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:oaiCache=${hasOpenAICacheControl}${mediaSuffix}${storeSuffix}:${lastMsg}`;
       const usageObj = {
         prompt_tokens: isMultiTurn ? 1500 : 10,
         completion_tokens: 5,
@@ -1315,6 +1326,121 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     } finally {
       await fs.rm(audioWorkDir, { recursive: true, force: true });
     }
+
+    // 14. Opt-in OpenAI sendStoreFalse (Codex / Cockpit Tools cache compatibility) & field-scoped fallbacks
+    const saveStoreProvider = await client.callTool({
+      name: 'app_save_provider',
+      arguments: {
+        name: 'Mock Codex Proxy',
+        protocol: 'openai',
+        baseUrl: `${mock.baseUrl}/v1`,
+        apiKey: 'test-openai-secret',
+        enabled: true,
+        sendStoreFalse: true,
+      },
+    });
+    const storeProvId = saveStoreProvider.structuredContent.savedProviderId;
+    const stateWithStore = await client.callTool({ name: 'app_get_state', arguments: {} });
+    assert.equal(
+      stateWithStore.structuredContent.providers.find((p) => p.id === storeProvId).sendStoreFalse,
+      true,
+    );
+
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: storeProvId,
+        model: {
+          id: 'gpt-6.3-astra',
+          enabled: true,
+          modalities: ['text', 'vision', 'audio', 'reasoning', 'tools'],
+          reasoningEffort: 'auto',
+        },
+      },
+    });
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: storeProvId,
+        model: {
+          id: 'claude-opus-5-5',
+          enabled: true,
+          modalities: ['text', 'reasoning'],
+          reasoningEffort: 'auto',
+        },
+      },
+    });
+
+    // Sends store: false alongside prompt_cache_key on non-Claude OpenAI model
+    const storeSentRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: storeProvId, model: 'gpt-6.3-astra', prompt: 'store-check' },
+    });
+    assert.equal(storeSentRes.isError, undefined, JSON.stringify(storeSentRes));
+    assert.ok(
+      storeSentRes.content[0].text.includes('cacheKey=yes:oaiCache=false:store=false:store-check'),
+      `Expected store=false in response: ${storeSentRes.content[0].text}`,
+    );
+
+    // Claude models skip store: false even when provider enables sendStoreFalse
+    const claudeNoStoreRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: storeProvId, model: 'claude-opus-5-5', prompt: 'claude-skip-store' },
+    });
+    assert.equal(claudeNoStoreRes.isError, undefined, JSON.stringify(claudeNoStoreRes));
+    assert.ok(!claudeNoStoreRes.content[0].text.includes(':store='));
+
+    // Rejecting stream_options with "Unknown parameter: stream_options" must NOT collaterally disable prompt_cache_key or store: false
+    const unknownStreamOptsRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: storeProvId,
+        model: 'gpt-6.3-astra',
+        prompt: 'reject-unknown-stream-options',
+      },
+    });
+    assert.equal(unknownStreamOptsRes.isError, undefined, JSON.stringify(unknownStreamOptsRes));
+    assert.ok(
+      unknownStreamOptsRes.content[0].text.includes(
+        'cacheKey=yes:oaiCache=false:store=false:reject-unknown-stream-options',
+      ),
+      `Unexpected stream_options fallback output: ${unknownStreamOptsRes.content[0].text}`,
+    );
+
+    // Rejecting prompt_cache_key must STILL preserve store: false (decoupled from useCacheKey)
+    const cacheRejectedKeepStore = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: storeProvId, model: 'gpt-6.3-astra', prompt: 'reject-cache-key' },
+    });
+    assert.equal(cacheRejectedKeepStore.isError, undefined, JSON.stringify(cacheRejectedKeepStore));
+    assert.ok(
+      cacheRejectedKeepStore.content[0].text.includes(
+        'cacheKey=no:oaiCache=false:store=false:reject-cache-key',
+      ),
+      `store=false should remain when cacheKey is rejected: ${cacheRejectedKeepStore.content[0].text}`,
+    );
+
+    // Separate model target: rejecting store with "Unknown parameter: store" must NOT collaterally kill prompt_cache_key
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: storeProvId,
+        model: {
+          id: 'gpt-4o-mini',
+          enabled: true,
+          modalities: ['text'],
+        },
+      },
+    });
+    const storeRejectedKeepCacheKey = await client.callTool({
+      name: 'call_extra_model',
+      arguments: { provider: storeProvId, model: 'gpt-4o-mini', prompt: 'reject-store' },
+    });
+    assert.equal(storeRejectedKeepCacheKey.isError, undefined, JSON.stringify(storeRejectedKeepCacheKey));
+    assert.ok(
+      storeRejectedKeepCacheKey.content[0].text.includes('cacheKey=yes:oaiCache=false:reject-store'),
+      `prompt_cache_key must survive store rejection: ${storeRejectedKeepCacheKey.content[0].text}`,
+    );
   } finally {
     await client.close();
     await mock.close();

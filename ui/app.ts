@@ -105,7 +105,7 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.8.0' }, {});
+const app = new App({ name: 'Extra Model', version: '0.8.1' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';
@@ -145,8 +145,18 @@ interface ProviderDraft {
   clearApiKey: boolean;
   apiKeyEnv: string;
   enabled: boolean;
+  sendStoreFalse: boolean;
   notes: string;
   dirty: boolean;
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return host === 'localhost' || host === '::1' || host === '[::1]' || host.startsWith('127.');
+  } catch {
+    return false;
+  }
 }
 
 let draft: ProviderDraft | null = null;
@@ -220,6 +230,7 @@ function createEmptyDraft(preset?: PresetTemplate): ProviderDraft {
     clearApiKey: false,
     apiKeyEnv: preset?.apiKeyEnv ?? '',
     enabled: true,
+    sendStoreFalse: false,
     notes: '',
     dirty: false,
   };
@@ -260,6 +271,7 @@ function syncDraftFromSelection(force = false): void {
     clearApiKey: false,
     apiKeyEnv: found.apiKeyEnv,
     enabled: found.enabled,
+    sendStoreFalse: Boolean(found.sendStoreFalse),
     notes: found.notes,
     dirty: false,
   };
@@ -508,6 +520,15 @@ function renderProviderSection(): void {
   const claudeCacheTipHtml = hasClaudeModelUnderOpenAI
     ? `<div class="inline-banner info" style="margin-top:8px;"><span>${esc(s.claudeOpenaiCacheTip)}</span></div>`
     : '';
+  const showLoopbackStoreTip =
+    !isNew &&
+    currentProvider.protocol === 'openai' &&
+    !currentProvider.sendStoreFalse &&
+    isLoopbackUrl(currentProvider.baseUrl) &&
+    currentProvider.models.some((m) => m.enabled && !/claude/i.test(m.id));
+  const loopbackStoreTipHtml = showLoopbackStoreTip
+    ? `<div class="inline-banner info" style="margin-top:8px;"><span>${esc(s.loopbackStoreCacheTip)}</span></div>`
+    : '';
 
   const summaryBarHtml = !isNew
     ? `
@@ -523,6 +544,7 @@ function renderProviderSection(): void {
           </div>
           <div class="provider-subline">
             <span>${esc(currentProvider.baseUrl)}</span>
+            ${currentProvider.protocol === 'openai' && currentProvider.sendStoreFalse ? `<span>· store: false</span>` : ''}
             ${currentProvider.notes ? `<span>· ${esc(currentProvider.notes)}</span>` : ''}
           </div>
         </div>
@@ -564,7 +586,12 @@ function renderProviderSection(): void {
       ? s.keyKeepPlaceholder(currentProvider.maskedApiKey)
       : s.keyInputPlaceholder;
 
-    const hasAdvanced = Boolean(draft.apiKeyEnv || draft.notes || draft.clearApiKey);
+    const hasAdvanced = Boolean(
+      draft.apiKeyEnv ||
+        draft.notes ||
+        draft.clearApiKey ||
+        (draft.protocol === 'openai' && (draft.sendStoreFalse || isLoopbackUrl(draft.baseUrl))),
+    );
     const isConfirmingDelete = currentProvider && confirmDeleteId === currentProvider.id;
 
     formHtml = `
@@ -607,6 +634,16 @@ function renderProviderSection(): void {
               <label for="field-notes">${esc(s.fieldNotes)}</label>
               <input id="field-notes" type="text" value="${esc(draft.notes)}" placeholder="${esc(s.fieldNotesPlaceholder)}" />
             </div>
+            ${
+              draft.protocol === 'openai'
+                ? `<div class="field full">
+                     <label class="checkbox-inline">
+                       <input id="field-send-store-false" type="checkbox" ${draft.sendStoreFalse ? 'checked' : ''} />
+                       <span>${esc(s.sendStoreFalseLabel)}</span>
+                     </label>
+                   </div>`
+                : ''
+            }
             ${
               currentProvider?.hasApiKey
                 ? `<div class="field full">
@@ -662,7 +699,7 @@ function renderProviderSection(): void {
     `;
   }
 
-  container.innerHTML = `<div class="card">${summaryBarHtml}${bannerHtml}${claudeCacheTipHtml}${formHtml}</div>`;
+  container.innerHTML = `<div class="card">${summaryBarHtml}${bannerHtml}${claudeCacheTipHtml}${loopbackStoreTipHtml}${formHtml}</div>`;
   bindProviderSectionEvents(currentProvider, bannerKey);
 }
 
@@ -687,6 +724,7 @@ function bindProviderSectionEvents(currentProvider: AppProviderView | undefined,
   const urlEl = document.getElementById('field-url') as HTMLInputElement | null;
   const keyEl = document.getElementById('field-key') as HTMLInputElement | null;
   const clearKeyEl = document.getElementById('field-clear-key') as HTMLInputElement | null;
+  const sendStoreFalseEl = document.getElementById('field-send-store-false') as HTMLInputElement | null;
   const envEl = document.getElementById('field-key-env') as HTMLInputElement | null;
   const notesEl = document.getElementById('field-notes') as HTMLInputElement | null;
 
@@ -694,7 +732,11 @@ function bindProviderSectionEvents(currentProvider: AppProviderView | undefined,
     if (draft) { draft.name = nameEl.value; markDirty(); }
   });
   protoEl?.addEventListener('change', () => {
-    if (draft) { draft.protocol = protoEl.value as ProtocolType; markDirty(); }
+    if (draft) {
+      draft.protocol = protoEl.value as ProtocolType;
+      markDirty();
+      renderProviderSection();
+    }
   });
   urlEl?.addEventListener('input', () => {
     if (draft) { draft.baseUrl = urlEl.value; markDirty(); }
@@ -704,6 +746,9 @@ function bindProviderSectionEvents(currentProvider: AppProviderView | undefined,
   });
   clearKeyEl?.addEventListener('change', () => {
     if (draft) { draft.clearApiKey = clearKeyEl.checked; markDirty(); }
+  });
+  sendStoreFalseEl?.addEventListener('change', () => {
+    if (draft) { draft.sendStoreFalse = sendStoreFalseEl.checked; markDirty(); }
   });
   envEl?.addEventListener('input', () => {
     if (draft) { draft.apiKeyEnv = envEl.value; markDirty(); }
@@ -751,6 +796,7 @@ function bindProviderSectionEvents(currentProvider: AppProviderView | undefined,
           clearApiKey: draft.clearApiKey,
           apiKeyEnv: draft.apiKeyEnv,
           enabled: draft.enabled,
+          sendStoreFalse: draft.protocol === 'openai' ? draft.sendStoreFalse : false,
           notes: draft.notes,
         },
       );

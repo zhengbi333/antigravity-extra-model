@@ -61,6 +61,8 @@ export interface UiStrings {
   fieldNotes: string;
   fieldNotesPlaceholder: string;
   clearSavedKey: string;
+  sendStoreFalseLabel: string;
+  loopbackStoreCacheTip: string;
   saveAndFetch: string;
   savingAndFetching: string;
   saveOnly: string;
@@ -208,6 +210,10 @@ const ZH: UiStrings = {
   fieldNotes: '备注（可选）',
   fieldNotesPlaceholder: '用途或额度说明',
   clearSavedKey: '保存时清空当前已保存的 API Key',
+  sendStoreFalseLabel:
+    '显式发送 store: false（提升 Codex / Cockpit Tools 本地反代提示词缓存命中，不兼容时自动回退）',
+  loopbackStoreCacheTip:
+    '提示：检测到本机回环 OpenAI 代理。若此渠道为 Cockpit Tools / Codex 反代且提示词缓存命中为 0，请点击「编辑连接 -> 高级选项」勾选「显式发送 store: false」（对 Ollama 与其他远程中转完全零影响）。',
   saveAndFetch: '保存并拉取模型',
   savingAndFetching: '保存并拉取中...',
   saveOnly: '仅保存',
@@ -382,6 +388,10 @@ const EN: UiStrings = {
   fieldNotes: 'Notes (optional)',
   fieldNotesPlaceholder: 'Purpose or quota notes',
   clearSavedKey: 'Clear saved API key on save',
+  sendStoreFalseLabel:
+    'Send store: false (improves Codex / Cockpit Tools local proxy prompt caching; auto-fallbacks if unsupported)',
+  loopbackStoreCacheTip:
+    'Tip: Loopback OpenAI proxy detected. If this is a Cockpit Tools / Codex relay showing 0% cached tokens, open Edit -> Advanced and enable "Send store: false" (remote relays and Ollama remain untouched).',
   saveAndFetch: 'Save & Fetch Models',
   savingAndFetching: 'Saving & Fetching...',
   saveOnly: 'Save Only',
