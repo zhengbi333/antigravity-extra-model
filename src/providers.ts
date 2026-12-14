@@ -1464,16 +1464,45 @@ export async function invokeExtraModel(
       );
     };
 
+    type OpenAIProbeFlag = 'store' | 'cacheKey' | 'streamOptions' | 'reasoningEffort';
+    let activeProbe: OpenAIProbeFlag | null = null;
+    const triedProbes = new Set<OpenAIProbeFlag>();
+
+    const restoreActiveProbe = () => {
+      if (!activeProbe) return;
+      if (activeProbe === 'store') useStoreFalse = true;
+      else if (activeProbe === 'cacheKey') useCacheKey = true;
+      else if (activeProbe === 'streamOptions') useStreamOptions = true;
+      else if (activeProbe === 'reasoningEffort') useReasoningEffort = true;
+      activeProbe = null;
+    };
+
+    const commitActiveProbe = () => {
+      if (!activeProbe) return;
+      if (activeProbe === 'store') unsupportedStoreTargets.add(targetKey);
+      else if (activeProbe === 'cacheKey') unsupportedCacheKeyTargets.add(targetKey);
+      else if (activeProbe === 'streamOptions') unsupportedStreamOptionsTargets.add(targetKey);
+      else if (activeProbe === 'reasoningEffort') unsupportedReasoningEffortTargets.add(targetKey);
+      activeProbe = null;
+    };
+
     const handleOpenAICompatFallback = (status: number, rawText: string): boolean => {
       if (status !== 400 && status !== 422) return false;
+      // Restore any unsuccessful blind Pass-2 probe before deciding next action so innocent
+      // flags (especially store:false and prompt_cache_key) are never permanently blacklisted.
+      restoreActiveProbe();
       let changed = false;
-      const isGenericSchemaRejection =
+      const isFieldRejection =
         /unknown|unrecognized|unsupported|extra_forbidden|additional properties|unexpected|invalid|not allowed|not permitted/i.test(
           rawText,
         );
+      const isUnnamedExtraFieldRejection =
+        /\b(unknown|unrecognized|extra_forbidden|additional properties|unexpected (?:field|parameter|property|key))\b/i.test(
+          rawText,
+        );
 
-      // Pass 1: Field-scoped checks prevent an unrelated parameter rejection (e.g. store or
-      // stream_options) from collaterally blacklisting prompt_cache_key.
+      // Pass 1: Field-scoped checks prevent an unrelated parameter rejection (e.g. reasoning effort,
+      // store, or stream_options) from collaterally blacklisting prompt_cache_key.
       if (useStreamOptions && /\b(stream_options|include_usage)\b/i.test(rawText)) {
         unsupportedStreamOptionsTargets.add(targetKey);
         useStreamOptions = false;
@@ -1484,7 +1513,7 @@ export async function invokeExtraModel(
         useCacheKey = false;
         changed = true;
       }
-      if (useStoreFalse && isGenericSchemaRejection && /\bstore\b/i.test(rawText)) {
+      if (useStoreFalse && isFieldRejection && /\bstore\b/i.test(rawText)) {
         unsupportedStoreTargets.add(targetKey);
         useStoreFalse = false;
         changed = true;
@@ -1499,34 +1528,42 @@ export async function invokeExtraModel(
       }
       if (
         useReasoningEffort &&
-        /\breasoning_effort\b|adaptive thinking|output_config\.effort|\bthinking\b|unsupported.*reasoning/i.test(
+        /\breasoning(?:[._\s-]+)effort\b|adaptive thinking|output_config\.effort|\bthinking\b|(?:unsupported|not support|does not support|invalid).*reasoning/i.test(
           rawText,
         )
       ) {
-        unsupportedReasoningEffortTargets.add(targetKey);
+        // Distinguish a single unsupported tier value (e.g. `reasoning effort "none"`) from
+        // the endpoint rejecting reasoning_effort altogether so valid tiers keep working.
+        const isSingleValueRejection =
+          /does not support reasoning[\s._-]+effort|unsupported value|valid values|must be one of|use low/i.test(
+            rawText,
+          );
+        if (!isSingleValueRejection) {
+          unsupportedReasoningEffortTargets.add(targetKey);
+        }
         useReasoningEffort = false;
         changed = true;
       }
 
-      // Pass 2: If upstream returned a generic extra-field error without naming any field,
-      // strip optional parameters one at a time cleanly.
-      if (!changed && isGenericSchemaRejection) {
-        if (useStoreFalse) {
-          unsupportedStoreTargets.add(targetKey);
-          useStoreFalse = false;
+      // Pass 2: For unnamed unknown/extra-field errors only, probe disabling one optional flag at
+      // a time in isolation and commit to the blacklist ONLY when that retry succeeds.
+      if (!changed && isUnnamedExtraFieldRejection) {
+        const candidates: Array<[OpenAIProbeFlag, boolean]> = [
+          ['store', useStoreFalse],
+          ['cacheKey', useCacheKey],
+          ['streamOptions', useStreamOptions],
+          ['reasoningEffort', useReasoningEffort],
+        ];
+        for (const [flag, enabled] of candidates) {
+          if (!enabled || triedProbes.has(flag)) continue;
+          triedProbes.add(flag);
+          activeProbe = flag;
+          if (flag === 'store') useStoreFalse = false;
+          else if (flag === 'cacheKey') useCacheKey = false;
+          else if (flag === 'streamOptions') useStreamOptions = false;
+          else if (flag === 'reasoningEffort') useReasoningEffort = false;
           changed = true;
-        } else if (useCacheKey) {
-          unsupportedCacheKeyTargets.add(targetKey);
-          useCacheKey = false;
-          changed = true;
-        } else if (useStreamOptions) {
-          unsupportedStreamOptionsTargets.add(targetKey);
-          useStreamOptions = false;
-          changed = true;
-        } else if (useReasoningEffort) {
-          unsupportedReasoningEffortTargets.add(targetKey);
-          useReasoningEffort = false;
-          changed = true;
+          break;
         }
       }
       return changed;
@@ -1558,14 +1595,17 @@ export async function invokeExtraModel(
     };
 
     if (!stream) {
-      for (let attempt = 0; attempt < 6; attempt += 1) {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
         const res = await fetchJsonWithTimeout(
           endpoint,
           { method: 'POST', headers, body: JSON.stringify(buildOpenAIBody()) },
           callTimeoutMs,
           apiKey,
         );
-        if (res.ok) return parseOpenAIJsonResult(res.data);
+        if (res.ok) {
+          commitActiveProbe();
+          return parseOpenAIJsonResult(res.data);
+        }
         if (audios.length === 0 && shouldFallbackToImageEndpoint(res.status, res.rawText)) {
           return await invokeOpenAIImageEndpoint(
             provider,
@@ -1660,10 +1700,11 @@ export async function invokeExtraModel(
       };
     };
 
-    for (let attempt = 0; attempt < 6; attempt += 1) {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
       const streamRun = executeOpenAIStream();
       const res = await streamRun.run();
       if (res.ok) {
+        commitActiveProbe();
         return res.mode === 'json' ? streamRun.finalize(res.data) : streamRun.finalize();
       }
       if (audios.length === 0 && shouldFallbackToImageEndpoint(res.status, res.rawText)) {

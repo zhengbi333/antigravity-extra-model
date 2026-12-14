@@ -159,6 +159,23 @@ async function startMockUpstream() {
         res.end(JSON.stringify({ error: { message: 'Unknown parameter: store' } }));
         return;
       }
+      if (lastMsg === 'reject-reasoning-none' && payload.reasoning_effort === 'none') {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                'Upstream error: gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max',
+            },
+          }),
+        );
+        return;
+      }
+      if (lastMsg === 'reject-unnamed-stream-options' && payload.stream_options) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: 'Additional properties are not allowed' } }));
+        return;
+      }
       if (lastMsg === 'require-adaptive-openai' && payload.reasoning_effort) {
         res.statusCode = 400;
         res.end(
@@ -1440,6 +1457,71 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     assert.ok(
       storeRejectedKeepCacheKey.content[0].text.includes('cacheKey=yes:oaiCache=false:reject-store'),
       `prompt_cache_key must survive store rejection: ${storeRejectedKeepCacheKey.content[0].text}`,
+    );
+
+    // Regression: rejecting `reasoning effort "none"` must NOT poison store:false, prompt_cache_key, or valid tiers like "low"
+    await client.callTool({
+      name: 'app_upsert_model',
+      arguments: {
+        providerId: storeProvId,
+        model: {
+          id: 'gpt-6.3-astra-probe',
+          enabled: true,
+          modalities: ['text', 'reasoning'],
+          reasoningEffort: 'auto',
+        },
+      },
+    });
+    const noneRejectedRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: storeProvId,
+        model: 'gpt-6.3-astra-probe',
+        reasoningEffort: 'none',
+        prompt: 'reject-reasoning-none',
+      },
+    });
+    assert.equal(noneRejectedRes.isError, undefined, JSON.stringify(noneRejectedRes));
+    assert.ok(
+      noneRejectedRes.content[0].text.includes(
+        'gpt-6.3-astra-probe:unset:msgs=1:cacheKey=yes:oaiCache=false:store=false:reject-reasoning-none',
+      ),
+      `reasoning=none rejection poisoned store/cacheKey: ${noneRejectedRes.content[0].text}`,
+    );
+
+    const lowAfterNoneRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: storeProvId,
+        model: 'gpt-6.3-astra-probe',
+        reasoningEffort: 'low',
+        prompt: 'after-none-low-check',
+      },
+    });
+    assert.equal(lowAfterNoneRes.isError, undefined, JSON.stringify(lowAfterNoneRes));
+    assert.ok(
+      lowAfterNoneRes.content[0].text.includes(
+        'gpt-6.3-astra-probe:low:msgs=1:cacheKey=yes:oaiCache=false:store=false:after-none-low-check',
+      ),
+      `reasoning=low/store/cacheKey must survive prior none rejection: ${lowAfterNoneRes.content[0].text}`,
+    );
+
+    // Regression: unnamed "Additional properties are not allowed" caused by stream_options must probe in isolation and NOT poison store/cacheKey
+    const unnamedProbeRes = await client.callTool({
+      name: 'call_extra_model',
+      arguments: {
+        provider: storeProvId,
+        model: 'gpt-6.3-astra-probe',
+        reasoningEffort: 'low',
+        prompt: 'reject-unnamed-stream-options',
+      },
+    });
+    assert.equal(unnamedProbeRes.isError, undefined, JSON.stringify(unnamedProbeRes));
+    assert.ok(
+      unnamedProbeRes.content[0].text.includes(
+        'gpt-6.3-astra-probe:low:msgs=1:cacheKey=yes:oaiCache=false:store=false:reject-unnamed-stream-options',
+      ),
+      `Unnamed probe poisoned store/cacheKey: ${unnamedProbeRes.content[0].text}`,
     );
   } finally {
     await client.close();
