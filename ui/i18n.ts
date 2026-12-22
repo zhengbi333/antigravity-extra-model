@@ -22,6 +22,12 @@ export interface UiStrings {
   toastStreamOff: string;
   toastTimeoutSaved: (sec: number) => string;
   toastCallSettingsFail: (msg: string) => string;
+  jobs: {
+    title: string; hint: string; empty: string; failed: string; loading: string;
+    snapshot: (time: string) => string;
+    elapsed: string; events: string; bytes: string; first: string; idle: string;
+    chars: string; cached: string; finish: string;
+  };
   refresh: string;
   refreshTitle: string;
   newProvider: string;
@@ -171,6 +177,12 @@ const ZH: UiStrings = {
   toastStreamOff: '已切至「非流式（同步）响应」',
   toastTimeoutSaved: (sec) => `最大超时等待时间已设为 ${sec} 秒`,
   toastCallSettingsFail: (m) => `保存响应/超时配置失败：${m}`,
+  jobs: {
+    title: '任务活动', hint: '点击刷新查看任务快照，不会自动更新。', empty: '暂无任务',
+    failed: '无法读取任务，请重试。', loading: '读取中…', snapshot: (time) => `快照时间：${time}`,
+    elapsed: '耗时', events: '事件数', bytes: '字节数', first: '首个事件耗时', idle: '距上次事件',
+    chars: '输出字符数', cached: '缓存命中 token 数', finish: '结束原因',
+  },
   refresh: '刷新',
   refreshTitle: '重新加载本地配置',
   newProvider: '+ 新增渠道',
@@ -349,6 +361,12 @@ const EN: UiStrings = {
   toastStreamOff: 'Switched to Sync (non-streaming) mode',
   toastTimeoutSaved: (sec) => `Max request timeout set to ${sec}s`,
   toastCallSettingsFail: (m) => `Failed to save transport/timeout setting: ${m}`,
+  jobs: {
+    title: 'Task activity', hint: 'Refresh to view a snapshot. No automatic updates.', empty: 'No tasks',
+    failed: 'Could not load tasks. Try again.', loading: 'Loading…', snapshot: (time) => `Snapshot: ${time}`,
+    elapsed: 'Elapsed', events: 'Events', bytes: 'Bytes', first: 'First event', idle: 'Since last event',
+    chars: 'Output chars', cached: 'Cached tokens', finish: 'Finish reason',
+  },
   refresh: 'Refresh',
   refreshTitle: 'Reload local configuration',
   newProvider: '+ Add Provider',

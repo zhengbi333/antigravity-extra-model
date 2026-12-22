@@ -38,10 +38,15 @@ Google Antigravity 默认不支持直接填入你自己的第三方大模型 URL
 
 ---
 
+## 后台长任务（v0.9+）
+短任务仍用 `call_extra_model`。大型实现或预计超过 120 秒的任务，建议用 `submit_extra_model_job` 提交，按需指定 `timeoutSeconds`（如 900 秒，未传时沿用面板设置）。用 `get_extra_model_job` 等待状态（`waitSeconds` 最多 60 秒），完成后用 `get_extra_model_result` 获取结果，将 `nextOffset` 作为下一页 `offset` 直到返回 null。需要中止时用 `cancel_extra_model_job`。宿主超时不一定会发送取消信号。
+
+同一 MCP 进程最多并行 4 个任务，并行请用不同会话 ID。任务 ID 可用于读取结果，请勿分享。结果仅存在内存中，单条最多 400 万 UTF-16 单元，最多保留 1 小时，达到 32 条时优先淘汰最早完成的记录。面板可手动刷新查看统计。更新后可关闭再启用插件，重载前请先取回结果，进程退出后任务与结果会丢失。
+
 ## 环境要求
 
 - **Google Antigravity**（桌面端、IDE 或 `agy` CLI）
-- **Node.js 20+**（确保 `node` 在系统 `PATH` 中可用）
+- **Node.js 20.3+**（确保 `node` 在系统 `PATH` 中可用）
 
 ---
 

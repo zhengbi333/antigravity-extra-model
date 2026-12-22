@@ -105,7 +105,7 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.8.2' }, {});
+const app = new App({ name: 'Extra Model', version: '0.9.0' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';
@@ -1535,7 +1535,67 @@ function renderUpdateStrip(): void {
   });
 }
 
+interface TaskActivity {
+  model: string;
+  status: string;
+  elapsedMs: number;
+  events: number;
+  bytes: number;
+  firstEventMs?: number;
+  lastEventAgeMs?: number;
+  outputChars: number;
+  cachedTokens?: number;
+  finishReason?: string;
+}
+
+let activity: { jobs: TaskActivity[]; time: Date } | 'loading' | 'failed' | undefined;
+
+function renderJobs(): void {
+  const s = t().jobs;
+  document.getElementById('jobs-title')!.textContent = s.title;
+  const button = document.getElementById('jobs-refresh') as HTMLButtonElement;
+  button.textContent = t().refresh;
+  button.disabled = activity === 'loading';
+  const message = document.getElementById('jobs-message')!;
+  const list = document.getElementById('jobs-list')!;
+  list.replaceChildren();
+  if (typeof activity !== 'object') {
+    message.textContent = activity ? s[activity] : s.hint;
+    return;
+  }
+  message.textContent = activity.jobs.length ? s.snapshot(activity.time.toLocaleTimeString()) : s.empty;
+  for (const job of activity.jobs) {
+    const row = document.createElement('div');
+    const heading = document.createElement('strong');
+    heading.textContent = `${job.model} · ${job.status}`;
+    const metrics = [
+      `${s.elapsed}: ${job.elapsedMs} ms`, `${s.events}: ${job.events}`, `${s.bytes}: ${job.bytes}`,
+      job.firstEventMs != null && `${s.first}: ${job.firstEventMs} ms`,
+      job.lastEventAgeMs != null && `${s.idle}: ${job.lastEventAgeMs} ms`,
+      `${s.chars}: ${job.outputChars}`,
+      job.cachedTokens != null && `${s.cached}: ${job.cachedTokens}`,
+      job.finishReason && `${s.finish}: ${job.finishReason}`,
+    ];
+    row.append(heading, metrics.filter(Boolean).join(' · '));
+    list.append(row);
+  }
+}
+
+async function refreshJobs(): Promise<void> {
+  if (activity === 'loading') return;
+  activity = 'loading';
+  renderJobs();
+  try {
+    const { jobs } = await callAppTool<{ jobs: TaskActivity[] }>('app_get_jobs', {});
+    activity = Array.isArray(jobs) ? { jobs, time: new Date() } : 'failed';
+  } catch {
+    activity = 'failed';
+  }
+  renderJobs();
+}
+
 function renderAll(): void {
+  renderJobs();
   renderSummary();
   renderUpdateStrip();
   renderSidebar();
@@ -1676,6 +1736,11 @@ async function boot(): Promise<void> {
   };
 
   await app.connect();
+  if (app.getHostCapabilities()?.serverTools) {
+    document.getElementById('jobs-panel')!.hidden = false;
+    document.getElementById('jobs-refresh')!.addEventListener('click', refreshJobs);
+    renderJobs();
+  }
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);

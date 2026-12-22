@@ -1,3 +1,4 @@
+import { activity, recordText } from './jobs.js';
 import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -502,13 +503,14 @@ function createDeadline(timeoutMs: number): {
   dispose: () => void;
 } {
   const controller = new AbortController();
+  const parent = activity.getStore()?.signal;
   let expired = false;
   const timer = setTimeout(() => {
     expired = true;
     controller.abort();
   }, timeoutMs);
   return {
-    signal: controller.signal,
+    signal: parent ? AbortSignal.any([parent, controller.signal]) : controller.signal,
     timedOut: () => expired,
     dispose: () => clearTimeout(timer),
   };
@@ -589,8 +591,10 @@ async function fetchSseOrJsonWithTimeout(
   timeoutMs: number,
   secretToRedact: string,
   onEvent?: (evt: SseEvent) => void,
+  terminal?: () => boolean,
 ): Promise<StreamOrJsonResult> {
   const deadline = createDeadline(timeoutMs);
+  let grace: NodeJS.Timeout | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
     const headers = new Headers(init.headers);
@@ -645,10 +649,15 @@ async function fetchSseOrJsonWithTimeout(
         finished = true;
         return;
       }
+      activity.getStore()?.event(dataStr);
       sseEventCount += 1;
       const evt: SseEvent = { event: evtName, data: dataStr };
       if (onEvent) {
         onEvent(evt);
+        // Keep accepting trailing usage, but do not require a gateway to close after stop.
+        if (!grace && terminal?.()) {
+          grace = setTimeout(() => { finished = true; void reader?.cancel().catch(() => {}); }, 2000);
+        }
       } else {
         collected.push(evt);
       }
@@ -729,6 +738,7 @@ async function fetchSseOrJsonWithTimeout(
     }
     throw new Error(redactErrorText((err as Error).message || String(err), secretToRedact));
   } finally {
+    clearTimeout(grace);
     deadline.dispose();
   }
 }
@@ -1655,16 +1665,16 @@ export async function invokeExtraModel(
           const dText =
             extractOpenAITextContent(choice.delta.content) ||
             (typeof choice.delta.text === 'string' ? choice.delta.text : '');
-          if (dText) textParts.push(dText);
+          if (dText) recordText(textParts, dText);
           const dReason = choice.delta.reasoning_content ?? choice.delta.reasoning;
           if (typeof dReason === 'string' && dReason) reasoningParts.push(dReason);
         } else if (choice?.message && textParts.length === 0) {
           const mText = extractOpenAITextContent(choice.message.content);
-          if (mText) textParts.push(mText);
+          if (mText) recordText(textParts, mText);
           const mReason = choice.message.reasoning_content ?? choice.message.reasoning;
           if (typeof mReason === 'string' && mReason) reasoningParts.push(mReason);
         } else if (chunk?.delta?.type === 'text_delta' && typeof chunk.delta.text === 'string') {
-          textParts.push(chunk.delta.text);
+          recordText(textParts, chunk.delta.text);
         } else if (chunk?.delta?.type === 'thinking_delta' && typeof chunk.delta.thinking === 'string') {
           reasoningParts.push(chunk.delta.thinking);
         }
@@ -1684,6 +1694,7 @@ export async function invokeExtraModel(
             callTimeoutMs,
             apiKey,
             onEvent,
+            () => Boolean(finishReason),
           ),
         finalize: (resData?: unknown): InvokeModelResult => {
           if (resData !== undefined) return parseOpenAIJsonResult(resData);
@@ -1958,13 +1969,13 @@ export async function invokeExtraModel(
           if (payload.message?.stop_reason) stopReason = payload.message.stop_reason;
         } else if (evType === 'content_block_start' && payload.content_block) {
           if (payload.content_block.type === 'text' && payload.content_block.text) {
-            textParts.push(payload.content_block.text);
+            recordText(textParts, payload.content_block.text);
           } else if (payload.content_block.type === 'thinking' && payload.content_block.thinking) {
             thinkingParts.push(payload.content_block.thinking);
           }
         } else if (evType === 'content_block_delta' && payload.delta) {
           if (payload.delta.type === 'text_delta' && typeof payload.delta.text === 'string') {
-            textParts.push(payload.delta.text);
+            recordText(textParts, payload.delta.text);
           } else if (
             payload.delta.type === 'thinking_delta' &&
             typeof payload.delta.thinking === 'string'
@@ -2091,7 +2102,7 @@ export async function invokeExtraModel(
           if (p.thought) {
             thoughtParts.push(p.text);
           } else {
-            textParts.push(p.text);
+            recordText(textParts, p.text);
           }
         }
         if (p.inlineData?.data) {

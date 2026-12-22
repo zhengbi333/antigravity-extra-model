@@ -1,3 +1,4 @@
+import { Activity, activity, JobStore } from './jobs.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -347,102 +348,101 @@ async function main(): Promise<void> {
     },
   );
 
-  server.registerTool(
-    'call_extra_model',
-    {
-      title: 'Call Extra Model',
-      description:
-        'Invoke an enabled third-party model configured in Extra Model. Call list_extra_models first to verify exact provider, model ID, and enabled modalities. Prefer passing local code/doc paths via filePaths (zero-copy direct read by the local MCP server—avoids spending Antigravity tokens reading & copying files!) and pass a stable sessionId across follow-up turns for multi-turn memory and upstream prompt cache hits.',
-      inputSchema: {
-        provider: z.string().min(1).describe('Provider ID or exact provider name from list_extra_models'),
-        model: z.string().min(1).describe('Enabled model ID under that provider'),
-        prompt: z.string().optional().describe('Single-turn user prompt (can be combined with filePaths, messages, or sessionId)'),
-        filePaths: z
-          .array(z.string())
-          .optional()
-          .describe(
-            'Optional local UTF-8 text/code file paths (optionally with #Lstart-Lend) read directly by the local MCP server and attached to this turn without consuming Antigravity tokens. Secret/credential files and plugin data directory are blocked.',
-          ),
-        messages: z
-          .array(
-            z.object({
-              role: z.enum(['system', 'user', 'assistant']),
-              content: z.string(),
-            }),
-          )
-          .optional()
-          .describe('Optional multi-turn conversation messages'),
-        systemPrompt: z
-          .string()
-          .optional()
-          .describe('Optional system instruction (locked across turns when using sessionId unless changed)'),
-        sessionId: z
-          .string()
-          .min(1)
-          .max(128)
-          .optional()
-          .describe(
-            'Optional in-memory multi-turn session ID (scoped to provider + model). Reusing the same sessionId preserves text conversation history and identical prompt prefixes for upstream prompt caching. Media attachments (imagePaths/audioPaths) are request-scoped and should be re-passed if a follow-up turn needs them again.',
-          ),
-        resetSession: z
-          .boolean()
-          .optional()
-          .describe('When true with sessionId, clears prior history for that session before sending this turn.'),
-        cacheKey: z
-          .string()
-          .min(1)
-          .max(128)
-          .optional()
-          .describe('Optional explicit prompt cache routing key (auto-derived from sessionId or provider/model when omitted).'),
-        imagePaths: z
-          .array(z.string())
-          .optional()
-          .describe('Optional local image file paths (for vision models or image_gen editing via /images/edits)'),
-        audioPaths: z
-          .array(z.string())
-          .optional()
-          .describe(
-            'Optional local audio file paths or base64 data URLs (request-scoped, for audio-capable models; OpenAI Chat Completions supports wav/mp3; Gemini Native accepts wav/mp3/ogg/flac/aac/m4a/webm/aiff depending on upstream model codec support)',
-          ),
-        imageSize: z
-          .string()
-          .optional()
-          .describe('Optional output image size for image_gen models (e.g. "1024x1024", "1536x1024", "1024x1536", "auto")'),
-        imageQuality: z
-          .string()
-          .optional()
-          .describe('Optional output image quality for image_gen models (e.g. "auto", "low", "medium", "high", "hd", "standard")'),
-        imageCount: z
-          .number()
-          .int()
-          .min(1)
-          .max(4)
-          .optional()
-          .describe('Optional number of images to generate (1-4) for image_gen models'),
-        outputDir: z
-          .string()
-          .optional()
-          .describe('Optional local directory path to save generated images (defaults to ${PLUGIN_DATA}/generated-images)'),
-        temperature: z.number().min(0).max(2).optional(),
-        maxTokens: z.number().int().positive().optional(),
-        reasoningEffort: REASONING_ENUM.optional().describe(
-          'Optional reasoning tier override (auto, none, low, medium, high, xhigh). Defaults to the model setting configured by the user.',
-        ),
-        stream: z
-          .boolean()
-          .optional()
-          .describe('Optional override for upstream SSE streaming (defaults to user UI setting, true by default).'),
-        timeoutSeconds: z
-          .number()
-          .int()
-          .min(MIN_CALL_TIMEOUT_SECONDS)
-          .max(MAX_CALL_TIMEOUT_SECONDS)
-          .optional()
-          .describe(`Optional max wait timeout override in seconds (${MIN_CALL_TIMEOUT_SECONDS}-${MAX_CALL_TIMEOUT_SECONDS}). Defaults to user UI setting.`),
-      },
-    },
-    async (args) => {
+  const jobs = new JobStore();
+  const busy = new Set<string>();
+  const callSchema = {
+    provider: z.string().min(1).describe('Provider ID or exact provider name from list_extra_models'),
+    model: z.string().min(1).describe('Enabled model ID under that provider'),
+    prompt: z.string().optional().describe('Single-turn user prompt (can be combined with filePaths, messages, or sessionId)'),
+    filePaths: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Optional local UTF-8 text/code file paths (optionally with #Lstart-Lend) read directly by the local MCP server and attached to this turn without consuming Antigravity tokens. Secret/credential files and plugin data directory are blocked.',
+      ),
+    messages: z
+      .array(
+        z.object({
+          role: z.enum(['system', 'user', 'assistant']),
+          content: z.string(),
+        }),
+      )
+      .optional()
+      .describe('Optional multi-turn conversation messages'),
+    systemPrompt: z
+      .string()
+      .optional()
+      .describe('Optional system instruction (locked across turns when using sessionId unless changed)'),
+    sessionId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Optional in-memory multi-turn session ID (scoped to provider + model). Reusing the same sessionId preserves text conversation history and identical prompt prefixes for upstream prompt caching. Media attachments (imagePaths/audioPaths) are request-scoped and should be re-passed if a follow-up turn needs them again.',
+      ),
+    resetSession: z
+      .boolean()
+      .optional()
+      .describe('When true with sessionId, clears prior history for that session before sending this turn.'),
+    cacheKey: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Optional explicit prompt cache routing key (auto-derived from sessionId or provider/model when omitted).'),
+    imagePaths: z
+      .array(z.string())
+      .optional()
+      .describe('Optional local image file paths (for vision models or image_gen editing via /images/edits)'),
+    audioPaths: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Optional local audio file paths or base64 data URLs (request-scoped, for audio-capable models; OpenAI Chat Completions supports wav/mp3; Gemini Native accepts wav/mp3/ogg/flac/aac/m4a/webm/aiff depending on upstream model codec support)',
+      ),
+    imageSize: z
+      .string()
+      .optional()
+      .describe('Optional output image size for image_gen models (e.g. "1024x1024", "1536x1024", "1024x1536", "auto")'),
+    imageQuality: z
+      .string()
+      .optional()
+      .describe('Optional output image quality for image_gen models (e.g. "auto", "low", "medium", "high", "hd", "standard")'),
+    imageCount: z
+      .number()
+      .int()
+      .min(1)
+      .max(4)
+      .optional()
+      .describe('Optional number of images to generate (1-4) for image_gen models'),
+    outputDir: z
+      .string()
+      .optional()
+      .describe('Optional local directory path to save generated images (defaults to ${PLUGIN_DATA}/generated-images)'),
+    temperature: z.number().min(0).max(2).optional(),
+    maxTokens: z.number().int().positive().optional(),
+    reasoningEffort: REASONING_ENUM.optional().describe(
+      'Optional reasoning tier override (auto, none, low, medium, high, xhigh). Defaults to the model setting configured by the user.',
+    ),
+    stream: z
+      .boolean()
+      .optional()
+      .describe('Optional override for upstream SSE streaming (defaults to user UI setting, true by default).'),
+    timeoutSeconds: z
+      .number()
+      .int()
+      .min(MIN_CALL_TIMEOUT_SECONDS)
+      .max(MAX_CALL_TIMEOUT_SECONDS)
+      .optional()
+      .describe(`Optional max wait timeout override in seconds (${MIN_CALL_TIMEOUT_SECONDS}-${MAX_CALL_TIMEOUT_SECONDS}). Defaults to user UI setting.`),
+  };
+  type Args = z.infer<z.ZodObject<typeof callSchema>>;
+  async function execute(args: Args, stats: Activity) {
+    jobs.track(stats);
+    return activity.run(stats, async () => {
       const data = await store.load();
+      stats.signal.throwIfAborted();
       const provider = findProvider(data.providers, args.provider);
       if (!provider) {
         return errorResult(
@@ -524,172 +524,235 @@ async function main(): Promise<void> {
         ? `${provider.id}::${modelCfg.id}::${cleanSessionId}`
         : undefined;
 
-      pruneSessions(sessions);
-      if (sessionKey && args.resetSession) {
-        sessions.delete(sessionKey);
-      }
-      const existingSession = sessionKey ? sessions.get(sessionKey) : undefined;
-
-      const composePromptWithFiles = (rawPrompt?: string): string | undefined => {
-        const trimmed = rawPrompt?.trim() || '';
-        if (attachedFiles.contextBlock && trimmed) {
-          return `${attachedFiles.contextBlock}\n\n${trimmed}`;
+      if (sessionKey && busy.has(sessionKey)) return errorResult('Session busy; wait for the previous turn.');
+      if (sessionKey) busy.add(sessionKey);
+      try {
+        pruneSessions(sessions);
+        if (sessionKey && args.resetSession) {
+          sessions.delete(sessionKey);
         }
-        if (attachedFiles.contextBlock) {
-          return attachedFiles.contextBlock;
+        const existingSession = sessionKey ? sessions.get(sessionKey) : undefined;
+
+        const composePromptWithFiles = (rawPrompt?: string): string | undefined => {
+          const trimmed = rawPrompt?.trim() || '';
+          if (attachedFiles.contextBlock && trimmed) {
+            return `${attachedFiles.contextBlock}\n\n${trimmed}`;
+          }
+          if (attachedFiles.contextBlock) {
+            return attachedFiles.contextBlock;
+          }
+          return rawPrompt;
+        };
+
+        // Build current turn input & combine with prior session history when sessionId is used.
+        let callSystemPrompt = args.systemPrompt?.trim() || undefined;
+        let callMessages = args.messages ? args.messages.map((m) => ({ ...m })) : undefined;
+        let callPrompt = composePromptWithFiles(args.prompt);
+        let newNonSystemTurnMessages: ChatMessage[] = [];
+
+        if (attachedFiles.contextBlock && !args.prompt?.trim() && callMessages && callMessages.length > 0) {
+          const lastUserRevIdx = [...callMessages].reverse().findIndex((m) => m.role === 'user');
+          if (lastUserRevIdx >= 0) {
+            const targetIdx = callMessages.length - 1 - lastUserRevIdx;
+            callMessages[targetIdx] = {
+              ...callMessages[targetIdx],
+              content: `${attachedFiles.contextBlock}\n\n${callMessages[targetIdx].content}`,
+            };
+            callPrompt = undefined;
+          }
         }
-        return rawPrompt;
-      };
 
-      // Build current turn input & combine with prior session history when sessionId is used.
-      let callSystemPrompt = args.systemPrompt?.trim() || undefined;
-      let callMessages = args.messages ? args.messages.map((m) => ({ ...m })) : undefined;
-      let callPrompt = composePromptWithFiles(args.prompt);
-      let newNonSystemTurnMessages: ChatMessage[] = [];
-
-      if (attachedFiles.contextBlock && !args.prompt?.trim() && callMessages && callMessages.length > 0) {
-        const lastUserRevIdx = [...callMessages].reverse().findIndex((m) => m.role === 'user');
-        if (lastUserRevIdx >= 0) {
-          const targetIdx = callMessages.length - 1 - lastUserRevIdx;
-          callMessages[targetIdx] = {
-            ...callMessages[targetIdx],
-            content: `${attachedFiles.contextBlock}\n\n${callMessages[targetIdx].content}`,
-          };
-          callPrompt = undefined;
-        }
-      }
-
-      if (sessionKey) {
-        const inlineSystems: string[] = [];
-        const incoming: ChatMessage[] = [];
-        if (Array.isArray(callMessages)) {
-          for (const msg of callMessages) {
-            if (!msg.content.trim()) continue;
-            if (msg.role === 'system') {
-              inlineSystems.push(msg.content.trim());
-            } else {
-              incoming.push({ role: msg.role, content: msg.content });
+        if (sessionKey) {
+          const inlineSystems: string[] = [];
+          const incoming: ChatMessage[] = [];
+          if (Array.isArray(callMessages)) {
+            for (const msg of callMessages) {
+              if (!msg.content.trim()) continue;
+              if (msg.role === 'system') {
+                inlineSystems.push(msg.content.trim());
+              } else {
+                incoming.push({ role: msg.role, content: msg.content });
+              }
             }
           }
-        }
-        if (callPrompt?.trim()) {
-          incoming.push({ role: 'user', content: callPrompt });
-        }
-        if (incoming.length === 0) {
-          return errorResult('Provide a non-empty "prompt", "filePaths", or non-system "messages" for this session turn.');
-        }
-
-        const mergedRequestedSystem = [callSystemPrompt, ...inlineSystems].filter(Boolean).join('\n\n') || undefined;
-        callSystemPrompt = mergedRequestedSystem ?? existingSession?.systemPrompt;
-        newNonSystemTurnMessages = incoming;
-        callMessages = [...(existingSession?.messages ?? []), ...incoming];
-        callPrompt = undefined;
-      }
-
-      const effectiveCacheKey =
-        args.cacheKey?.trim() ||
-        derivePromptCacheKey(
-          provider.id,
-          modelCfg.id,
-          cleanSessionId ? `session:${cleanSessionId}` : `sys:${callSystemPrompt ?? 'default'}`,
-        );
-
-      const effectiveStream = typeof args.stream === 'boolean' ? args.stream : data.stream;
-      const effectiveTimeoutSeconds =
-        typeof args.timeoutSeconds === 'number'
-          ? normalizeTimeoutSeconds(args.timeoutSeconds)
-          : data.requestTimeoutSeconds;
-      const imageOutputDir = args.outputDir?.trim() || path.join(dataDir, 'generated-images');
-
-      try {
-        const result = await invokeExtraModel(provider, modelCfg.id, {
-          prompt: callPrompt,
-          messages: callMessages,
-          systemPrompt: callSystemPrompt,
-          imagePaths: args.imagePaths,
-          audioPaths: args.audioPaths,
-          blockedDataDir: dataDir,
-          imageSize: args.imageSize,
-          imageQuality: args.imageQuality,
-          imageCount: args.imageCount,
-          imageOutputDir,
-          allowImageGenEndpoint: isImageGenRequest,
-          temperature: args.temperature,
-          maxTokens: args.maxTokens,
-          reasoningEffort: effectiveReasoning,
-          cacheKey: effectiveCacheKey,
-          stream: effectiveStream,
-          timeoutSeconds: effectiveTimeoutSeconds,
-        });
-
-        let sessionTurn: number | undefined;
-        if (sessionKey && !(result.generatedImages && result.generatedImages.length > 0)) {
-          const updatedMessages = [...(existingSession?.messages ?? []), ...newNonSystemTurnMessages];
-          if (result.text.trim()) {
-            updatedMessages.push({ role: 'assistant', content: result.text });
+          if (callPrompt?.trim()) {
+            incoming.push({ role: 'user', content: callPrompt });
           }
-          const trimmedMessages =
-            updatedMessages.length > MAX_SESSION_MESSAGES
-              ? updatedMessages.slice(updatedMessages.length - MAX_SESSION_MESSAGES)
-              : updatedMessages;
-          sessionTurn = (existingSession?.turnCount ?? 0) + 1;
-          sessions.set(sessionKey, {
+          if (incoming.length === 0) {
+            return errorResult('Provide a non-empty "prompt", "filePaths", or non-system "messages" for this session turn.');
+          }
+
+          const mergedRequestedSystem = [callSystemPrompt, ...inlineSystems].filter(Boolean).join('\n\n') || undefined;
+          callSystemPrompt = mergedRequestedSystem ?? existingSession?.systemPrompt;
+          newNonSystemTurnMessages = incoming;
+          callMessages = [...(existingSession?.messages ?? []), ...incoming];
+          callPrompt = undefined;
+        }
+
+        const effectiveCacheKey =
+          args.cacheKey?.trim() ||
+          derivePromptCacheKey(
+            provider.id,
+            modelCfg.id,
+            cleanSessionId ? `session:${cleanSessionId}` : `sys:${callSystemPrompt ?? 'default'}`,
+          );
+
+        const effectiveStream = typeof args.stream === 'boolean' ? args.stream : data.stream;
+        const effectiveTimeoutSeconds =
+          typeof args.timeoutSeconds === 'number'
+            ? normalizeTimeoutSeconds(args.timeoutSeconds)
+            : data.requestTimeoutSeconds;
+        const imageOutputDir = args.outputDir?.trim() || path.join(dataDir, 'generated-images');
+
+        try {
+          const result = await invokeExtraModel(provider, modelCfg.id, {
+            prompt: callPrompt,
+            messages: callMessages,
             systemPrompt: callSystemPrompt,
-            messages: trimmedMessages,
-            turnCount: sessionTurn,
-            updatedAt: Date.now(),
+            imagePaths: args.imagePaths,
+            audioPaths: args.audioPaths,
+            blockedDataDir: dataDir,
+            imageSize: args.imageSize,
+            imageQuality: args.imageQuality,
+            imageCount: args.imageCount,
+            imageOutputDir,
+            allowImageGenEndpoint: isImageGenRequest,
+            temperature: args.temperature,
+            maxTokens: args.maxTokens,
+            reasoningEffort: effectiveReasoning,
+            cacheKey: effectiveCacheKey,
+            stream: effectiveStream,
+            timeoutSeconds: effectiveTimeoutSeconds,
           });
-          pruneSessions(sessions);
-        }
 
-        const cacheBits: string[] = [];
-        if (typeof result.usage?.cachedTokens === 'number' && result.usage.cachedTokens > 0) {
-          cacheBits.push(`cached: ${result.usage.cachedTokens}`);
-        }
-        if (
-          typeof result.usage?.cacheCreationTokens === 'number' &&
-          result.usage.cacheCreationTokens > 0
-        ) {
-          cacheBits.push(`cache_write: ${result.usage.cacheCreationTokens}`);
-        }
-        const transportMode = result.generatedImages?.length
-          ? 'image'
-          : result.streamed
-            ? 'stream'
-            : 'sync';
-        const tokenSegment = result.usage?.totalTokens
-          ? ` · ${result.usage.totalTokens} tokens${cacheBits.length > 0 ? ` (${cacheBits.join(', ')})` : ''}`
-          : cacheBits.length > 0
-            ? ` · ${cacheBits.join(', ')}`
-            : '';
-        const filesSegment =
-          attachedFiles.fileCount > 0
-            ? ` · files: ${attachedFiles.fileCount} (${(attachedFiles.totalBytes / 1024).toFixed(1)}KB)`
-            : '';
-        const imagesSegment =
-          result.generatedImages && result.generatedImages.length > 0
-            ? ` · images: ${result.generatedImages.length}`
-            : '';
-        const audioSegment = audioCount > 0 ? ` · audio: ${audioCount}` : '';
-        const sessionSegment =
-          cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
+          stats.signal.throwIfAborted();
+          stats.outputChars = result.text.length;
+          stats.finishReason = result.finishReason;
+          stats.cachedTokens = result.usage?.cachedTokens;
+          let sessionTurn: number | undefined;
+          if (sessionKey && !(result.generatedImages && result.generatedImages.length > 0)) {
+            const updatedMessages = [...(existingSession?.messages ?? []), ...newNonSystemTurnMessages];
+            if (result.text.trim()) {
+              updatedMessages.push({ role: 'assistant', content: result.text });
+            }
+            const trimmedMessages =
+              updatedMessages.length > MAX_SESSION_MESSAGES
+                ? updatedMessages.slice(updatedMessages.length - MAX_SESSION_MESSAGES)
+                : updatedMessages;
+            sessionTurn = (existingSession?.turnCount ?? 0) + 1;
+            sessions.set(sessionKey, {
+              systemPrompt: callSystemPrompt,
+              messages: trimmedMessages,
+              turnCount: sessionTurn,
+              updatedAt: Date.now(),
+            });
+            pruneSessions(sessions);
+          }
 
-        const parts: string[] = [
-          `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${imagesSegment}${audioSegment}${sessionSegment}]`,
-        ];
-        if (result.reasoning) {
-          parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);
-        }
-        parts.push(`\n${result.text}`);
+          const cacheBits: string[] = [];
+          if (typeof result.usage?.cachedTokens === 'number' && result.usage.cachedTokens > 0) {
+            cacheBits.push(`cached: ${result.usage.cachedTokens}`);
+          }
+          if (
+            typeof result.usage?.cacheCreationTokens === 'number' &&
+            result.usage.cacheCreationTokens > 0
+          ) {
+            cacheBits.push(`cache_write: ${result.usage.cacheCreationTokens}`);
+          }
+          const transportMode = result.generatedImages?.length
+            ? 'image'
+            : result.streamed
+              ? 'stream'
+              : 'sync';
+          const tokenSegment = result.usage?.totalTokens
+            ? ` · ${result.usage.totalTokens} tokens${cacheBits.length > 0 ? ` (${cacheBits.join(', ')})` : ''}`
+            : cacheBits.length > 0
+              ? ` · ${cacheBits.join(', ')}`
+              : '';
+          const filesSegment =
+            attachedFiles.fileCount > 0
+              ? ` · files: ${attachedFiles.fileCount} (${(attachedFiles.totalBytes / 1024).toFixed(1)}KB)`
+              : '';
+          const imagesSegment =
+            result.generatedImages && result.generatedImages.length > 0
+              ? ` · images: ${result.generatedImages.length}`
+              : '';
+          const audioSegment = audioCount > 0 ? ` · audio: ${audioCount}` : '';
+          const sessionSegment =
+            cleanSessionId && sessionTurn ? ` · session: ${cleanSessionId} (turn ${sessionTurn})` : '';
 
-        return {
-          content: [{ type: 'text', text: parts.join('\n') }],
-        };
-      } catch (err) {
-        return errorResult(`Failed calling ${provider.name}/${modelCfg.id}: ${(err as Error).message}`);
-      }
-    },
-  );
+          const parts: string[] = [
+            `[${provider.name} / ${modelCfg.id} · ${transportMode} · ${result.latencyMs}ms${tokenSegment}${filesSegment}${imagesSegment}${audioSegment}${sessionSegment}]`,
+          ];
+          if (result.reasoning) {
+            parts.push(`\n<reasoning>\n${result.reasoning}\n</reasoning>`);
+          }
+          parts.push(`\n${result.text}`);
+
+          return {
+            content: [{ type: 'text' as const, text: parts.join('\n') }],
+          };
+        } catch (err) {
+          return errorResult(`Failed calling ${provider.name}/${modelCfg.id}: ${(err as Error).message}`);
+        }
+      } finally { if (sessionKey) busy.delete(sessionKey); }
+    });
+  }
+
+  server.registerTool('call_extra_model', {
+    title: 'Call Extra Model', inputSchema: callSchema,
+    description: 'Short calls only. List enabled models first. Use filePaths and stable sessionId. For full implementations or potentially long tasks use submit_extra_model_job instead.',
+  }, async (args, extra) => {
+    const stats = new Activity(args.model, extra.signal);
+    try {
+      const reply = await execute(args, stats);
+      stats.status = 'isError' in reply ? 'failed' : 'completed';
+      return reply;
+    } finally {
+      if (extra.signal.aborted) stats.status = 'cancelled';
+      else if (stats.status === 'running') stats.status = 'failed';
+      stats.end = Date.now();
+    }
+  });
+  server.registerTool('submit_extra_model_job', {
+    description: 'Start a long call, same policy and options as call_extra_model. Returns a private in-memory jobId. Set timeoutSeconds for expected runtime. Keep this MCP process alive.',
+    inputSchema: callSchema,
+  }, async args => {
+    try { return jsonContent(jobs.submit(args.model, stats => execute(args, stats))); }
+    catch (err) { return errorResult((err as Error).message); }
+  });
+  const ticket = { jobId: z.string().uuid() };
+  const missing = () => errorResult('Unknown or expired job ID in this MCP process.');
+  server.registerTool('get_extra_model_job', {
+    description: 'Check job status; waitSeconds waits up to 60s for completion without cancelling the job.',
+    inputSchema: { ...ticket, waitSeconds: z.number().int().min(0).max(60).optional() },
+  }, async ({jobId, waitSeconds}, extra) => {
+    const job = jobs.get(jobId);
+    if (!job) return missing();
+    await job.wait(waitSeconds ?? 0, extra.signal);
+    return jsonContent({ ...job.stats.view(), error: job.stats.status === 'failed' ? job.text : undefined });
+  });
+  server.registerTool('get_extra_model_result', {
+    description: 'Read a completed job. Pass nextOffset as offset until null. Results expire after one hour or capacity eviction.',
+    inputSchema: { ...ticket, offset: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(32000).optional() },
+  }, async ({jobId, offset, limit}) => {
+    const job = jobs.get(jobId);
+    if (!job) return missing();
+    try { return jsonContent(job.page(offset ?? 0, limit ?? 12000)); }
+    catch (err) { return errorResult((err as Error).message); }
+  });
+  server.registerTool('cancel_extra_model_job', {
+    description: 'Abort an active upstream job. Completed results remain available.', inputSchema: ticket,
+  }, async ({jobId}) => {
+    const job = jobs.get(jobId);
+    if (!job) return missing();
+    job.cancel();
+    return jsonContent(job.stats.view());
+  });
+  server.registerTool('app_get_jobs', {
+    description: 'Recent call metrics only', inputSchema: {}, _meta: APP_ONLY_META,
+  }, async () => jsonContent({ jobs: jobs.views() }));
+
 
   // ---------------------------------------------------------------------------
   // App-only tools (hidden from the model; used exclusively by the UI iframe)
@@ -1269,6 +1332,7 @@ async function main(): Promise<void> {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    jobs.close();
     try {
       await server.close();
     } catch {

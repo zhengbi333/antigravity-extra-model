@@ -48,6 +48,38 @@ body {
   gap: 10px;
 }
 
+#jobs-panel {
+  padding: 8px 14px;
+}
+
+#jobs-title {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+#jobs-refresh {
+  margin: 8px 6px 4px 0;
+}
+
+#jobs-list {
+  max-height: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+#jobs-list > div {
+  padding: 6px 0;
+  border-top: 1px solid var(--em-border);
+  color: var(--em-text-muted);
+}
+
+#jobs-list strong {
+  display: block;
+  color: var(--em-text);
+}
+
 /* Topbar */
 .topbar {
   display: flex;

@@ -37,7 +37,7 @@
             <span id="timeout-unit" class="timeout-unit">秒</span>
           </label>
           <button id="btn-update-panel" type="button" class="btn btn-secondary btn-sm update-trigger" title="检查更新 / Check updates">
-            <span id="update-trigger-text">v0.8.2</span>
+            <span id="update-trigger-text">v0.9.0</span>
             <span id="update-red-dot" class="update-red-dot hidden" aria-hidden="true"></span>
           </button>
           <button id="btn-lang-toggle" type="button" class="btn btn-secondary btn-sm" title="Switch language / 切换中英文">EN</button>
@@ -47,6 +47,12 @@
       </header>
 
       <section id="update-strip"></section>
+      <details id="jobs-panel" class="card" hidden>
+        <summary id="jobs-title"></summary>
+        <button type="button" id="jobs-refresh" class="btn btn-secondary btn-sm"></button>
+        <span class="hint" id="jobs-message" role="status"></span>
+        <div id="jobs-list"></div>
+      </details>
 
       <div id="toast-bar" class="toast hidden" role="status" aria-live="polite"></div>
 

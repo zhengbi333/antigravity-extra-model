@@ -38,10 +38,15 @@ Google Antigravity does not natively let you plug in your own third-party API UR
 
 ---
 
+## Long-running delegation (v0.9+)
+After checking dispatch policy and enabled modalities, keep short tasks on `call_extra_model`. For full implementations, large multi-file work or likely >120s, **use `submit_extra_model_job` instead** with the same input, model and reasoning tier. Do not reduce quality or silently truncate output. The configured upstream timeout still applies; for long jobs choose an appropriate `timeoutSeconds` (e.g. 900 unless a shorter limit is required). Use distinct session IDs for concurrent work. Keep the job ID private and stay in the same MCP process until collection. Continue other work, then use `get_extra_model_job` with `waitSeconds: 60` to wait as needed, not rapid polling. When completed, read `get_extra_model_result` and follow `nextOffset` as `offset` until null. Report failure or cancellation, do not blindly resubmit; use `cancel_extra_model_job` if no longer needed. Never treat submission as completion. Reloading loses jobs.
+
+Up to 4 concurrent jobs. Results (up to 4M UTF-16 units each) are in memory for up to one hour; oldest finished jobs may be evicted at 32 entries. Manual activity view shows statistics only. Job IDs grant access to results. A host timeout alone may not send cancellation. Toggle the plugin off/on to load a new build after collecting results.
+
 ## Requirements
 
 - **Google Antigravity** (Desktop App, IDE, or `agy` CLI)
-- **Node.js 20+** (`node` available on `PATH`)
+- **Node.js 20.3+** (`node` available on `PATH`)
 
 ---
 

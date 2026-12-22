@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -13,6 +14,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const serverEntry = path.join(rootDir, 'dist', 'server.mjs');
 
 async function startMockUpstream() {
+  const jobStreams = new EventEmitter();
   const counts = { anthropic: 0, gemini: 0, releaseChecks: 0 };
   const server = http.createServer(async (req, res) => {
     const url = req.url || '/';
@@ -228,6 +230,37 @@ async function startMockUpstream() {
 
       if (payload.stream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        if (lastMsg === 'job-long-stream') {
+          let frames = 0;
+          const send = setInterval(() => {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'long-frame-' } }] })}\n\n`);
+            if (++frames === 37) res.end('data: [DONE]\n\n');
+          }, 5000);
+          res.once('close', () => clearInterval(send));
+          return;
+        }
+        if (lastMsg === 'job-cancel' || lastMsg === 'job-held-open') {
+          const send = (event) => res.write('data: ' + JSON.stringify(event) + '\n\n');
+          send({ choices: [{ delta: { content: 'async-start:' } }] });
+          if (lastMsg === 'job-cancel') {
+            res.once('close', () => jobStreams.emit('aborted', !res.writableEnded));
+            jobStreams.emit('started');
+            return;
+          }
+          // Omit [DONE] and leave the socket open even after the late usage event.
+          const finish = setTimeout(() => {
+            send({ choices: [{ delta: { content: 'x'.repeat(1024) + ':end' }, finish_reason: 'stop' }] });
+          }, 100);
+          const usage = setTimeout(() => {
+            usageObj.prompt_tokens_details.cached_tokens = 7;
+            send({ choices: [], usage: usageObj });
+          }, 600);
+          res.once('close', () => {
+            clearTimeout(finish);
+            clearTimeout(usage);
+          });
+          return;
+        }
         const mid = Math.floor(contentText.length / 2);
         res.write(
           `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'mock-' } }] })}\r\n\r\n`,
@@ -423,12 +456,13 @@ async function startMockUpstream() {
   const addr = server.address();
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
+    jobStreams,
     counts,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
 
-test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protocol dispatch, and clean shutdown', async () => {
+test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protocol dispatch, and clean shutdown', async (t) => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-model-test-'));
   const mock = await startMockUpstream();
 
@@ -657,6 +691,127 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
     assert.ok(openaiRes.content[0].text.includes('· stream ·'));
     assert.ok(openaiRes.content[0].text.includes('openai-ok:gpt-4o-mini:high:msgs=1:cacheKey=yes:oaiCache=false:hello'));
     assert.ok(openaiRes.content[0].text.includes('mock-thought'));
+
+    async function jobTool(name, args) {
+      const response = await client.callTool({ name, arguments: args });
+      assert.ok(!response.isError, JSON.stringify(response));
+      return JSON.parse(response.content[0].text);
+    }
+
+    async function submit(prompt) {
+      const job = await jobTool('submit_extra_model_job', { provider: openaiId, model: 'gpt-4o-mini', prompt });
+      assert.ok(job.jobId);
+      assert.equal(job.status, 'running');
+      return job;
+    }
+
+    if (process.env.EXTRA_MODEL_LONG_TEST === '1') {
+      await t.test('185s streaming job outlives a 180s host window', async () => {
+        const { jobId } = await jobTool('submit_extra_model_job', {
+          provider: openaiId, model: 'gpt-4o-mini', prompt: 'job-long-stream', timeoutSeconds: 240,
+        });
+        for (let i = 0; i < 4; i++) {
+          const state = await jobTool('get_extra_model_job', { jobId, waitSeconds: 50 });
+          assert.equal(state.status, i < 3 ? 'running' : 'completed');
+          if (i === 3) assert.ok(state.elapsedMs > 180000);
+        }
+        const page = await jobTool('get_extra_model_result', { jobId });
+        assert.ok(page.text.endsWith('long-frame-'.repeat(37)));
+      });
+    }
+
+    await t.test('async jobs retain late usage and paginate results without waiting for EOF', async () => {
+      const { jobId } = await submit('job-held-open');
+      assert.equal((await jobTool('get_extra_model_job', { jobId, waitSeconds: 0 })).status, 'running');
+      const done = await jobTool('get_extra_model_job', { jobId, waitSeconds: 6 });
+      assert.equal(done.status, 'completed', JSON.stringify(done));
+      assert.ok(done.events >= 3, JSON.stringify(done));
+      const first = await jobTool('get_extra_model_result', { jobId, limit: 512 });
+      assert.equal(first.text.length, 512);
+      assert.equal(first.nextOffset, 512);
+      const rest = await jobTool('get_extra_model_result', { jobId, offset: first.nextOffset });
+      assert.equal(rest.nextOffset, null);
+      const full = await jobTool('get_extra_model_result', { jobId });
+      assert.equal(first.text + rest.text, full.text);
+      assert.match(full.text, /\u00b7 stream \u00b7/);
+      assert.match(full.text, /cached: 7\b/);
+      assert.ok(full.text.includes('async-start:' + 'x'.repeat(1024) + ':end'));
+    });
+
+    await t.test('cancelling a running job closes the upstream SSE response', async () => {
+      const started = once(mock.jobStreams, 'started', { signal: AbortSignal.timeout(5000) });
+      const [{ jobId }] = await Promise.all([submit('job-cancel'), started]);
+      const aborted = once(mock.jobStreams, 'aborted', { signal: AbortSignal.timeout(5000) });
+      const [cancel, [closedEarly]] = await Promise.all([jobTool('cancel_extra_model_job', { jobId }), aborted]);
+      assert.equal(cancel.status, 'cancelled');
+      assert.equal(closedEarly, true);
+      assert.equal((await jobTool('get_extra_model_job', { jobId })).status, 'cancelled');
+    });
+
+    await t.test('MCP cancellation aborts a direct upstream stream', async () => {
+      const controller = new AbortController();
+      const started = once(mock.jobStreams, 'started', { signal: AbortSignal.timeout(5000) });
+      const aborted = once(mock.jobStreams, 'aborted', { signal: AbortSignal.timeout(5000) });
+      const call = client.callTool({ name: 'call_extra_model', arguments: {
+        provider: openaiId, model: 'gpt-4o-mini', prompt: 'job-cancel',
+      } }, undefined, { signal: controller.signal });
+      await started;
+      controller.abort();
+      await assert.rejects(call);
+      assert.deepEqual(await aborted, [true]);
+    });
+
+    await t.test('jobs isolate sessions and keep activity metadata private', async () => {
+      const args = { provider: openaiId, model: 'gpt-4o-mini', sessionId: 'private-session', prompt: 'job-cancel' };
+      const started = once(mock.jobStreams, 'started', { signal: AbortSignal.timeout(5000) });
+      const { jobId } = await jobTool('submit_extra_model_job', args);
+      await started;
+      try {
+        const duplicate = await jobTool('submit_extra_model_job', { ...args, prompt: 'conflict' });
+        const rejected = await jobTool('get_extra_model_job', { jobId: duplicate.jobId, waitSeconds: 3 });
+        assert.match(rejected.error, /Session busy/);
+        const other = await submit('unrelated');
+        assert.equal((await jobTool('get_extra_model_job', { jobId: other.jobId, waitSeconds: 3 })).status, 'completed');
+        const view = await jobTool('app_get_jobs', {});
+        assert.ok(view.jobs.some(j => j.status === 'running'));
+        assert.ok(!JSON.stringify(view).includes(jobId));
+        assert.doesNotMatch(JSON.stringify(view), /private-session|job-cancel|async-start|conflict|unrelated|test-openai-secret/);
+      } finally { await jobTool('cancel_extra_model_job', { jobId }); }
+    });
+
+    await t.test('four concurrent jobs retain distinct tickets and enforce capacity', async () => {
+      const jobs = await Promise.all(Array.from({ length: 4 }, () => submit('job-cancel')));
+      try {
+        assert.equal(new Set(jobs.map(j => j.jobId)).size, 4);
+        const refused = await client.callTool({ name: 'submit_extra_model_job', arguments: {
+          provider: openaiId, model: 'gpt-4o-mini', prompt: 'fifth',
+        } });
+        assert.equal(refused.isError, true);
+        assert.match(refused.content[0].text, /Four active/);
+      } finally {
+        await Promise.all(jobs.map(({jobId}) => jobTool('cancel_extra_model_job', {jobId})));
+      }
+      const {jobId} = await submit('unicode-\u{1f680}-end');
+      const done = await jobTool('get_extra_model_job', { jobId, waitSeconds: 5 });
+      assert.equal(done.status, 'completed');
+      const {text} = await jobTool('get_extra_model_result', {jobId});
+      const limit = text.indexOf('\u{1f680}') + 1;
+      assert.ok(limit > 0);
+      const page = await jobTool('get_extra_model_result', {jobId, limit});
+      assert.ok(page.text.endsWith('\u{1f680}'));
+      assert.equal((await jobTool('get_extra_model_result', {jobId, offset: page.nextOffset})).text, '-end');
+    });
+
+    await t.test('async jobs report upstream failure and reject unknown IDs', async () => {
+      const { jobId } = await submit('trigger-long-secret-error');
+      const failure = await jobTool('get_extra_model_job', { jobId, waitSeconds: 6 });
+      assert.equal(failure.status, 'failed');
+      assert.doesNotMatch(JSON.stringify(failure), /test-openai-secret/);
+      for (const name of ['get_extra_model_job', 'get_extra_model_result', 'cancel_extra_model_job']) {
+        const invalid = await client.callTool({ name, arguments: { jobId: 'bdfa00f1-9f3d-4721-b631-b8c4d5a55e41' } });
+        assert.equal(invalid.isError, true, name);
+      }
+    });
 
     // Switching UI global transport to sync (non-streaming) changes default mode cleanly
     await client.callTool({
