@@ -1302,6 +1302,327 @@ async function invokeOpenAIImageEndpoint(
   };
 }
 
+type OpenAIResponsesPayload = {
+  error?: { message?: string } | null;
+  status?: string;
+  incomplete_details?: { reason?: string } | null;
+  output_text?: string;
+  output?: Array<{
+    type?: string;
+    content?: Array<{ type?: string; text?: string }>;
+    summary?: Array<{ type?: string; text?: string }>;
+  }>;
+  usage?: OpenAIRawUsage;
+};
+
+function extractOpenAIResponsesOutput(payload?: OpenAIResponsesPayload): {
+  text: string;
+  reasoning: string;
+} {
+  const texts: string[] = [];
+  const reasons: string[] = [];
+  if (Array.isArray(payload?.output)) {
+    for (const item of payload.output) {
+      if (item?.type === 'reasoning') {
+        if (Array.isArray(item.summary)) {
+          for (const part of item.summary) {
+            if (typeof part?.text === 'string' && part.text) reasons.push(part.text);
+          }
+        }
+        if (Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (typeof part?.text === 'string' && part.text) reasons.push(part.text);
+          }
+        }
+      } else if (Array.isArray(item?.content)) {
+        for (const part of item.content) {
+          if (
+            typeof part?.text === 'string' &&
+            part.text &&
+            (part.type === 'output_text' || part.type === 'text' || !part.type)
+          ) {
+            texts.push(part.text);
+          }
+        }
+      }
+    }
+  }
+  if (texts.length === 0 && typeof payload?.output_text === 'string' && payload.output_text) {
+    texts.push(payload.output_text);
+  }
+  return { text: texts.join(''), reasoning: reasons.join('') };
+}
+
+async function invokeOpenAIResponsesEndpoint(opts: {
+  provider: ProviderConfig;
+  modelId: string;
+  params: CallExtraModelParams;
+  messages: ChatMessage[];
+  images: ResolvedImage[];
+  audios: ResolvedAudio[];
+  headers: Record<string, string>;
+  apiKey: string;
+  stream: boolean;
+  callTimeoutMs: number;
+  startedAt: number;
+  useCacheKey: boolean;
+  useStoreFalse: boolean;
+  useReasoningEffort: boolean;
+}): Promise<InvokeModelResult> {
+  const {
+    provider,
+    modelId,
+    params,
+    messages,
+    images,
+    audios,
+    headers,
+    apiKey,
+    stream,
+    callTimeoutMs,
+    startedAt,
+  } = opts;
+  const endpoint = buildEndpointUrl(provider.baseUrl, 'openai', '/responses');
+  const attachIdx = findLastUserIndex(messages);
+  let useTemperature = typeof params.temperature === 'number';
+  let useCacheKey = opts.useCacheKey;
+  let useStoreFalse = opts.useStoreFalse;
+  let useReasoningEffort = opts.useReasoningEffort;
+
+  const buildResponsesBody = () => {
+    const input: Array<Record<string, unknown>> = [];
+    if (params.systemPrompt?.trim()) {
+      input.push({ type: 'message', role: 'system', content: params.systemPrompt.trim() });
+    }
+    const hasAttachments = images.length > 0 || audios.length > 0;
+    messages.forEach((msg, idx) => {
+      if (idx === attachIdx && hasAttachments) {
+        const parts: Array<Record<string, unknown>> = [{ type: 'input_text', text: msg.content }];
+        for (const img of images) {
+          parts.push({
+            type: 'input_image',
+            image_url: `data:${img.mimeType};base64,${img.base64}`,
+          });
+        }
+        for (const audio of audios) {
+          parts.push({
+            type: 'input_audio',
+            audio_url: `data:${audio.mimeType};base64,${audio.base64}`,
+          });
+        }
+        input.push({ type: 'message', role: msg.role, content: parts });
+      } else {
+        input.push({ type: 'message', role: msg.role, content: msg.content });
+      }
+    });
+
+    const body: Record<string, unknown> = {
+      model: modelId,
+      input,
+    };
+    if (typeof params.maxTokens === 'number') body.max_output_tokens = params.maxTokens;
+    if (useTemperature && typeof params.temperature === 'number') body.temperature = params.temperature;
+    if (useReasoningEffort && params.reasoningEffort && params.reasoningEffort !== 'auto') {
+      body.reasoning = { effort: params.reasoningEffort };
+    }
+    if (useCacheKey && params.cacheKey) {
+      body.prompt_cache_key = params.cacheKey;
+    }
+    if (useStoreFalse) {
+      body.store = false;
+    }
+    if (stream) {
+      body.stream = true;
+    }
+    return body;
+  };
+
+  // Retry-local field-scoped fallbacks so /responses rejections never poison /chat/completions state.
+  const handleResponsesCompatFallback = (status: number, rawText: string): boolean => {
+    if (status !== 400 && status !== 422) return false;
+    let changed = false;
+    if (useTemperature && /\btemperature\b/i.test(rawText)) {
+      useTemperature = false;
+      changed = true;
+    }
+    if (useStoreFalse && /\bstore\b/i.test(rawText)) {
+      useStoreFalse = false;
+      changed = true;
+    }
+    if (useCacheKey && /\bprompt_cache_key\b/i.test(rawText)) {
+      useCacheKey = false;
+      changed = true;
+    }
+    if (
+      useReasoningEffort &&
+      /\breasoning\b/i.test(rawText) &&
+      !/does not support reasoning[\s._-]+effort|unsupported value|valid values|must be one of|use low/i.test(
+        rawText,
+      )
+    ) {
+      useReasoningEffort = false;
+      changed = true;
+    }
+    return changed;
+  };
+
+  const parseResponsesJsonResult = (data: unknown): InvokeModelResult => {
+    const parsed = data as OpenAIResponsesPayload;
+    if (parsed?.status === 'failed' || parsed?.error?.message) {
+      throw new Error(
+        redactErrorText(parsed?.error?.message || 'Responses API request failed.', apiKey),
+      );
+    }
+    const { text, reasoning } = extractOpenAIResponsesOutput(parsed);
+    const finishReason =
+      parsed?.status === 'incomplete'
+        ? parsed.incomplete_details?.reason || 'incomplete'
+        : parsed?.status === 'completed'
+          ? 'stop'
+          : parsed?.status;
+    return {
+      text,
+      reasoning: reasoning.trim() ? reasoning : undefined,
+      finishReason,
+      streamed: false,
+      usage: buildOpenAIUsage(parsed?.usage),
+      latencyMs: Date.now() - startedAt,
+    };
+  };
+
+  if (!stream) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const res = await fetchJsonWithTimeout(
+        endpoint,
+        { method: 'POST', headers, body: JSON.stringify(buildResponsesBody()) },
+        callTimeoutMs,
+        apiKey,
+      );
+      if (res.ok) {
+        return parseResponsesJsonResult(res.data);
+      }
+      if (!handleResponsesCompatFallback(res.status, res.rawText)) {
+        throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+      }
+    }
+    throw new Error('Failed invoking OpenAI Responses endpoint after parameter compatibility retries.');
+  }
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const textParts: string[] = [];
+    const reasoningParts: string[] = [];
+    let completed = false;
+    let finishReason: string | undefined;
+    let lastUsage: OpenAIRawUsage | undefined;
+
+    const onEvent = (evt: SseEvent) => {
+      let payload: {
+        type?: string;
+        delta?: string;
+        text?: string;
+        message?: string;
+        error?: { message?: string } | null;
+        response?: OpenAIResponsesPayload;
+      };
+      try {
+        payload = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+      const evType = payload?.type || evt.event;
+      if (evType === 'error' || (!evType && payload?.error?.message)) {
+        throw new Error(
+          redactErrorText(
+            payload?.error?.message || payload?.message || 'Responses API stream error.',
+            apiKey,
+          ),
+        );
+      }
+      if (evType === 'response.failed') {
+        completed = true;
+        throw new Error(
+          redactErrorText(
+            payload?.response?.error?.message ||
+              payload?.error?.message ||
+              'Responses API stream failed.',
+            apiKey,
+          ),
+        );
+      }
+      if (
+        evType === 'response.output_text.delta' &&
+        typeof payload.delta === 'string' &&
+        payload.delta
+      ) {
+        recordText(textParts, payload.delta);
+      } else if (
+        evType === 'response.output_text.done' &&
+        textParts.length === 0 &&
+        typeof payload.text === 'string' &&
+        payload.text
+      ) {
+        recordText(textParts, payload.text);
+      } else if (
+        (evType === 'response.reasoning_summary_text.delta' ||
+          evType === 'response.reasoning_text.delta') &&
+        typeof payload.delta === 'string' &&
+        payload.delta
+      ) {
+        reasoningParts.push(payload.delta);
+      } else if (
+        (evType === 'response.reasoning_summary_text.done' ||
+          evType === 'response.reasoning_text.done') &&
+        reasoningParts.length === 0 &&
+        typeof payload.text === 'string' &&
+        payload.text
+      ) {
+        reasoningParts.push(payload.text);
+      } else if (evType === 'response.completed' || evType === 'response.incomplete') {
+        completed = true;
+        finishReason =
+          evType === 'response.incomplete'
+            ? payload?.response?.incomplete_details?.reason || 'incomplete'
+            : 'stop';
+        if (payload?.response?.usage) {
+          lastUsage = payload.response.usage;
+        }
+        const fallback = extractOpenAIResponsesOutput(payload?.response);
+        if (textParts.length === 0 && fallback.text) {
+          recordText(textParts, fallback.text);
+        }
+        if (reasoningParts.length === 0 && fallback.reasoning) {
+          reasoningParts.push(fallback.reasoning);
+        }
+      }
+    };
+
+    const res = await fetchSseOrJsonWithTimeout(
+      endpoint,
+      { method: 'POST', headers, body: JSON.stringify(buildResponsesBody()) },
+      callTimeoutMs,
+      apiKey,
+      onEvent,
+      () => completed,
+    );
+    if (res.ok) {
+      if (res.mode === 'json') return parseResponsesJsonResult(res.data);
+      const reasoning = reasoningParts.join('');
+      return {
+        text: textParts.join(''),
+        reasoning: reasoning.trim() ? reasoning : undefined,
+        finishReason,
+        streamed: true,
+        usage: buildOpenAIUsage(lastUsage),
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+    if (!handleResponsesCompatFallback(res.status, res.rawText)) {
+      throw new Error(`HTTP ${res.status}: ${res.rawText}`);
+    }
+  }
+  throw new Error('Failed invoking OpenAI Responses endpoint after parameter compatibility retries.');
+}
+
 /**
  * Invokes an enabled model on a configured upstream provider.
  */
@@ -1474,6 +1795,14 @@ export async function invokeExtraModel(
       );
     };
 
+    const shouldFallbackToResponsesAudioEndpoint = (status: number, rawText: string): boolean => {
+      return (
+        audios.length > 0 &&
+        (status === 400 || status === 422) &&
+        /input_audio.{0,80}responses|cannot be converted to responses/i.test(rawText)
+      );
+    };
+
     type OpenAIProbeFlag = 'store' | 'cacheKey' | 'streamOptions' | 'reasoningEffort';
     let activeProbe: OpenAIProbeFlag | null = null;
     const triedProbes = new Set<OpenAIProbeFlag>();
@@ -1616,6 +1945,24 @@ export async function invokeExtraModel(
           commitActiveProbe();
           return parseOpenAIJsonResult(res.data);
         }
+        if (shouldFallbackToResponsesAudioEndpoint(res.status, res.rawText)) {
+          return await invokeOpenAIResponsesEndpoint({
+            provider,
+            modelId,
+            params,
+            messages,
+            images,
+            audios,
+            headers,
+            apiKey,
+            stream: false,
+            callTimeoutMs,
+            startedAt,
+            useCacheKey,
+            useStoreFalse,
+            useReasoningEffort,
+          });
+        }
         if (audios.length === 0 && shouldFallbackToImageEndpoint(res.status, res.rawText)) {
           return await invokeOpenAIImageEndpoint(
             provider,
@@ -1717,6 +2064,24 @@ export async function invokeExtraModel(
       if (res.ok) {
         commitActiveProbe();
         return res.mode === 'json' ? streamRun.finalize(res.data) : streamRun.finalize();
+      }
+      if (shouldFallbackToResponsesAudioEndpoint(res.status, res.rawText)) {
+        return await invokeOpenAIResponsesEndpoint({
+          provider,
+          modelId,
+          params,
+          messages,
+          images,
+          audios,
+          headers,
+          apiKey,
+          stream: true,
+          callTimeoutMs,
+          startedAt,
+          useCacheKey,
+          useStoreFalse,
+          useReasoningEffort,
+        });
       }
       if (audios.length === 0 && shouldFallbackToImageEndpoint(res.status, res.rawText)) {
         return await invokeOpenAIImageEndpoint(

@@ -105,7 +105,7 @@ const REASONING_ORDER: readonly ReasoningEffort[] = [
   'xhigh',
 ];
 
-const app = new App({ name: 'Extra Model', version: '0.9.0' }, {});
+const app = new App({ name: 'Extra Model', version: '0.9.1' }, {});
 
 let providers: AppProviderView[] = [];
 let dispatchMode: DispatchMode = 'auto';

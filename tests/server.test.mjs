@@ -15,7 +15,8 @@ const serverEntry = path.join(rootDir, 'dist', 'server.mjs');
 
 async function startMockUpstream() {
   const jobStreams = new EventEmitter();
-  const counts = { anthropic: 0, gemini: 0, releaseChecks: 0 };
+  const counts = { anthropic: 0, gemini: 0, releaseChecks: 0, responses: 0 };
+  const lastResponsesPayloads = [];
   const server = http.createServer(async (req, res) => {
     const url = req.url || '/';
     let bodyText = '';
@@ -101,6 +102,88 @@ async function startMockUpstream() {
       return;
     }
 
+    if (req.method === 'POST' && url.startsWith('/v1/responses')) {
+      counts.responses += 1;
+      const payload = JSON.parse(bodyText);
+      lastResponsesPayloads.push(payload);
+      const serializedInput = JSON.stringify(payload.input ?? []);
+      if (serializedInput.includes('reject-responses-temp') && payload.temperature !== undefined) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: { message: 'Unsupported parameter: temperature is not supported with this model' },
+          }),
+        );
+        return;
+      }
+      if (serializedInput.includes('responses-audio-fail') && payload.stream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.end(
+          `event: response.failed\ndata: ${JSON.stringify({
+            type: 'response.failed',
+            response: { status: 'failed', error: { message: 'synthetic-responses-failure' } },
+          })}\n\n`,
+        );
+        return;
+      }
+      const userParts = (payload.input ?? []).findLast((m) => m.role === 'user')?.content;
+      const audioParts = Array.isArray(userParts)
+        ? userParts.filter((p) => p?.type === 'input_audio')
+        : [];
+      const imgParts = Array.isArray(userParts)
+        ? userParts.filter((p) => p?.type === 'input_image')
+        : [];
+      const summary = `resp-ok:model=${payload.model}:audio=${audioParts.length}:imgs=${imgParts.length}:temp=${payload.temperature ?? 'unset'}:max=${payload.max_output_tokens ?? 'unset'}:effort=${payload.reasoning?.effort ?? 'unset'}:cacheKey=${payload.prompt_cache_key ? 'yes' : 'no'}:store=${payload.store ?? 'unset'}:hasCacheCtrl=${bodyText.includes('cache_control')}`;
+      const isIncomplete = serializedInput.includes('responses-audio-incomplete');
+      const usageObj = {
+        input_tokens: 120,
+        input_tokens_details: { cached_tokens: 96 },
+        output_tokens: 30,
+        total_tokens: 150,
+      };
+      if (payload.stream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        const send = (type, data) => {
+          res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        };
+        send('response.reasoning_summary_text.delta', { delta: 'resp-' });
+        send('response.reasoning_text.delta', { delta: 'thought' });
+        const mid = Math.floor(summary.length / 2);
+        send('response.output_text.delta', { delta: summary.slice(0, mid) });
+        send('response.output_text.delta', { delta: summary.slice(mid) });
+        if (isIncomplete) {
+          send('response.incomplete', {
+            response: {
+              status: 'incomplete',
+              incomplete_details: { reason: 'max_output_tokens' },
+              usage: usageObj,
+            },
+          });
+        } else {
+          send('response.completed', {
+            response: {
+              status: 'completed',
+              usage: usageObj,
+            },
+          });
+        }
+        res.end();
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          status: isIncomplete ? 'incomplete' : 'completed',
+          incomplete_details: isIncomplete ? { reason: 'max_output_tokens' } : null,
+          output: [
+            { type: 'reasoning', summary: [{ type: 'summary_text', text: 'resp-json-thought' }] },
+            { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: summary }] },
+          ],
+          usage: usageObj,
+        }),
+      );
+      return;
+    }
+
     if (req.method === 'POST' && url.startsWith('/v1/chat/completions')) {
       const payload = JSON.parse(bodyText);
       const rawLastContent = payload.messages.at(-1)?.content;
@@ -110,6 +193,29 @@ async function startMockUpstream() {
           : Array.isArray(rawLastContent)
             ? rawLastContent.map((p) => p?.text ?? '').join('')
             : '';
+      if (lastMsg.includes('trigger-responses-audio-fallback')) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                'content type "input_audio" cannot be converted to Responses; use a native compatible endpoint',
+            },
+          }),
+        );
+        return;
+      }
+      if (lastMsg.includes('trigger-ordinary-audio-400')) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'Invalid audio sample rate; expected 16000 Hz',
+            },
+          }),
+        );
+        return;
+      }
       if (payload.model === 'custom-image-reroute') {
         res.statusCode = 400;
         res.end(
@@ -458,6 +564,7 @@ async function startMockUpstream() {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     jobStreams,
     counts,
+    lastResponsesPayloads,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -1678,6 +1785,157 @@ test('Extra Model MCP server end-to-end UI resource, key isolation, multi-protoc
       ),
       `Unnamed probe poisoned store/cacheKey: ${unnamedProbeRes.content[0].text}`,
     );
+    // Regression: OpenAI audio fallback to /v1/responses when chat->responses rejects input_audio
+    await t.test('OpenAI audio falls back to /v1/responses with audio_url data URL', async () => {
+      const mediaTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'extra-model-resp-audio-'));
+      try {
+        const wavPath = path.join(mediaTmpDir, 'tone.wav');
+        const pngPath = path.join(mediaTmpDir, 'pixel.png');
+        const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary');
+        const pngBytes = Buffer.from(
+          '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+          'hex',
+        );
+        await fs.writeFile(wavPath, wavBytes);
+        await fs.writeFile(pngPath, pngBytes);
+
+        await client.callTool({
+          name: 'app_upsert_model',
+          arguments: {
+            providerId: storeProvId,
+            model: {
+              id: 'gpt-6.3-astra-audio-resp',
+              enabled: true,
+              modalities: ['text', 'vision', 'audio', 'reasoning', 'tools'],
+              reasoningEffort: 'auto',
+            },
+          },
+        });
+
+        // (a) Streaming fallback with audio + image + system prompt + reasoning + maxTokens + store:false
+        const respBefore = mock.counts.responses;
+        const streamFallback = await client.callTool({
+          name: 'call_extra_model',
+          arguments: {
+            provider: storeProvId,
+            model: 'gpt-6.3-astra-audio-resp',
+            sessionId: 'resp-audio-sess',
+            systemPrompt: 'Analyze audio concisely.',
+            prompt: 'trigger-responses-audio-fallback reject-responses-temp',
+            audioPaths: [wavPath],
+            imagePaths: [pngPath],
+            reasoningEffort: 'low',
+            temperature: 0.2,
+            maxTokens: 256,
+            stream: true,
+          },
+        });
+        assert.equal(streamFallback.isError, undefined, JSON.stringify(streamFallback));
+        assert.equal(mock.counts.responses - respBefore, 2, 'Should retry once after temperature rejection');
+        const sText = streamFallback.content[0].text;
+        assert.ok(sText.includes('stream'), sText);
+        assert.ok(sText.includes('150 tokens (cached: 96)'), sText);
+        assert.ok(sText.includes('resp-thought'), sText);
+        assert.ok(
+          sText.includes(
+            'resp-ok:model=gpt-6.3-astra-audio-resp:audio=1:imgs=1:temp=unset:max=256:effort=low:cacheKey=yes:store=false:hasCacheCtrl=false',
+          ),
+          sText,
+        );
+        assert.ok(sText.includes('session: resp-audio-sess (turn 1)'), sText);
+        const sentPayload = mock.lastResponsesPayloads.at(-1);
+        const userMsg = sentPayload.input.findLast((m) => m.role === 'user');
+        const audioPart = userMsg.content.find((p) => p.type === 'input_audio');
+        const imagePart = userMsg.content.find((p) => p.type === 'input_image');
+        assert.equal(audioPart.audio_url, `data:audio/wav;base64,${wavBytes.toString('base64')}`);
+        assert.equal(audioPart.input_audio, undefined);
+        assert.equal(imagePart.image_url, `data:image/png;base64,${pngBytes.toString('base64')}`);
+        assert.equal(sentPayload.stream_options, undefined);
+
+        // (b) Non-streaming fallback parses output[].content[], reasoning summary, usage & session turn 2
+        const syncFallback = await client.callTool({
+          name: 'call_extra_model',
+          arguments: {
+            provider: storeProvId,
+            model: 'gpt-6.3-astra-audio-resp',
+            sessionId: 'resp-audio-sess',
+            prompt: 'trigger-responses-audio-fallback',
+            audioPaths: [wavPath],
+            reasoningEffort: 'medium',
+            maxTokens: 128,
+            stream: false,
+          },
+        });
+        assert.equal(syncFallback.isError, undefined, JSON.stringify(syncFallback));
+        const syncText = syncFallback.content[0].text;
+        assert.ok(syncText.includes('sync'), syncText);
+        assert.ok(syncText.includes('150 tokens (cached: 96)'), syncText);
+        assert.ok(syncText.includes('resp-json-thought'), syncText);
+        assert.ok(
+          syncText.includes(
+            'resp-ok:model=gpt-6.3-astra-audio-resp:audio=1:imgs=0:temp=unset:max=128:effort=medium:cacheKey=yes:store=false:hasCacheCtrl=false',
+          ),
+          syncText,
+        );
+        assert.ok(syncText.includes('session: resp-audio-sess (turn 2)'), syncText);
+
+        // (b2) Streaming response.failed surfaces error cleanly
+        const failedStream = await client.callTool({
+          name: 'call_extra_model',
+          arguments: {
+            provider: storeProvId,
+            model: 'gpt-6.3-astra-audio-resp',
+            prompt: 'trigger-responses-audio-fallback responses-audio-fail',
+            audioPaths: [wavPath],
+            stream: true,
+          },
+        });
+        assert.equal(failedStream.isError, true);
+        assert.match(failedStream.content[0].text, /synthetic-responses-failure/);
+
+        // (b3) Streaming response.incomplete still returns partial text and usage
+        const incompleteStream = await client.callTool({
+          name: 'call_extra_model',
+          arguments: {
+            provider: storeProvId,
+            model: 'gpt-6.3-astra-audio-resp',
+            prompt: 'trigger-responses-audio-fallback responses-audio-incomplete',
+            audioPaths: [wavPath],
+            stream: true,
+          },
+        });
+        assert.equal(incompleteStream.isError, undefined, JSON.stringify(incompleteStream));
+        assert.ok(incompleteStream.content[0].text.includes('150 tokens (cached: 96)'));
+
+        // (c) No audio OR ordinary 400 with audio must NOT trigger /v1/responses fallback
+        const respCountStable = mock.counts.responses;
+        const noAudioMatch = await client.callTool({
+          name: 'call_extra_model',
+          arguments: {
+            provider: storeProvId,
+            model: 'gpt-6.3-astra-audio-resp',
+            prompt: 'trigger-responses-audio-fallback',
+            stream: true,
+          },
+        });
+        assert.equal(noAudioMatch.isError, true);
+        const ordinaryAudioErr = await client.callTool({
+          name: 'call_extra_model',
+          arguments: {
+            provider: storeProvId,
+            model: 'gpt-6.3-astra-audio-resp',
+            prompt: 'trigger-ordinary-audio-400',
+            audioPaths: [wavPath],
+            stream: true,
+          },
+        });
+        assert.equal(ordinaryAudioErr.isError, true);
+        assert.match(ordinaryAudioErr.content[0].text, /sample rate/);
+        assert.equal(mock.counts.responses, respCountStable, 'Must not fall back to /v1/responses');
+      } finally {
+        await fs.rm(mediaTmpDir, { recursive: true, force: true });
+      }
+    });
   } finally {
     await client.close();
     await mock.close();
